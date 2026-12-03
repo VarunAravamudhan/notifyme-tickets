@@ -3,8 +3,8 @@ import os
 import re
 from datetime import datetime, timezone, timedelta
 import requests
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, HTMLResponse
 
 app = FastAPI()
 
@@ -13,6 +13,7 @@ CHAT_ID = (os.getenv("CHAT_ID") or "").strip()
 UPSTASH_URL = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip()
 UPSTASH_TOKEN = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
 TARGET_KEYWORD = (os.getenv("TARGET_KEYWORD") or "DOOMSDAY").strip()
+BG_IMAGE_URL = (os.getenv("BG_IMAGE_URL") or "/bg.jpg").strip()
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -38,6 +39,41 @@ def redis_set(key: str, value: str):
     )
 
 
+def add_subscriber(chat_id: str):
+    if not UPSTASH_URL or not UPSTASH_TOKEN or not chat_id:
+        return
+    requests.get(
+        f"{UPSTASH_URL}/sadd/subscribers/{chat_id}",
+        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+        timeout=10,
+    )
+
+
+def remove_subscriber(chat_id: str):
+    if not UPSTASH_URL or not UPSTASH_TOKEN or not chat_id:
+        return
+    requests.get(
+        f"{UPSTASH_URL}/srem/subscribers/{chat_id}",
+        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+        timeout=10,
+    )
+
+
+def get_subscribers() -> list[str]:
+    subs = set()
+    if CHAT_ID:
+        subs.add(CHAT_ID)
+    if UPSTASH_URL and UPSTASH_TOKEN:
+        res = requests.get(
+            f"{UPSTASH_URL}/smembers/subscribers",
+            headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+            timeout=10,
+        ).json()
+        for cid in res.get("result") or []:
+            subs.add(str(cid))
+    return list(subs)
+
+
 def already_alerted(key: str) -> bool:
     return redis_get(key) == "1"
 
@@ -56,12 +92,12 @@ def clear_alerted(key: str):
     )
 
 
-def send_telegram(message: str) -> dict:
+def send_telegram_to(chat_id: str, message: str) -> dict:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     res = requests.post(
         url,
         json={
-            "chat_id": CHAT_ID,
+            "chat_id": chat_id,
             "text": message,
             "parse_mode": "Markdown",
             "disable_web_page_preview": True,
@@ -69,6 +105,16 @@ def send_telegram(message: str) -> dict:
         timeout=10,
     )
     return res.json()
+
+
+def broadcast_telegram(message: str) -> list[dict]:
+    responses = []
+    for cid in get_subscribers():
+        try:
+            responses.append({"chat_id": cid, "response": send_telegram_to(cid, message)})
+        except Exception as e:
+            responses.append({"chat_id": cid, "error": str(e)})
+    return responses
 
 
 def check_district_cinema(cinema_id: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
@@ -137,8 +183,55 @@ CHECKERS = [
 ]
 
 
+@app.get("/bg.jpg")
+def serve_background():
+    if os.path.exists("bg.jpg"):
+        return FileResponse("bg.jpg", media_type="image/jpeg")
+    return HTMLResponse(status_code=404, content="No bg.jpg uploaded")
+
+
+@app.post("/telegram-webhook")
+async def telegram_webhook(request: Request):
+    update = await request.json()
+    message = update.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = str(chat.get("id") or "")
+    first_name = chat.get("first_name") or "Friend"
+    text = (message.get("text") or "").strip().lower()
+
+    if not chat_id:
+        return {"ok": True}
+
+    if text.startswith("/start"):
+        add_subscriber(chat_id)
+        send_telegram_to(
+            chat_id,
+            f"🎯 *Welcome {first_name}!* You're subscribed to *Spiave Ticket Radar*.\n\n"
+            f"Currently tracking: *{TARGET_KEYWORD}*\n"
+            "The second bookings open at *INOX Arcot Road* or *Rakki Cinemas Ambattur*, you'll get an instant alert here.\n\n"
+            "Send /stop anytime to mute alerts.",
+        )
+    elif text.startswith("/stop"):
+        remove_subscriber(chat_id)
+        send_telegram_to(chat_id, "🔕 You've been unsubscribed. Send /start anytime to rejoin!")
+
+    return {"ok": True}
+
+
+@app.get("/setup-webhook")
+def setup_webhook():
+    webhook_url = "https://spiave.in/telegram-webhook"
+    res = requests.get(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook",
+        params={"url": webhook_url},
+        timeout=10,
+    ).json()
+    return {"webhook_url": webhook_url, "telegram_response": res}
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
+    sub_count = len(get_subscribers())
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -147,18 +240,19 @@ def dashboard():
   <title>Spiave Radar • {TARGET_KEYWORD}</title>
   <style>
     :root {{
-      --bg: #090d16;
-      --card: #111827;
-      --border: #1f2937;
-      --text: #f3f4f6;
-      --muted: #9ca3af;
+      --card: rgba(9, 13, 22, 0.78);
+      --border: rgba(255, 255, 255, 0.14);
+      --text: #f9fafb;
+      --muted: #cbd5e1;
       --accent: #10b981;
-      --warn: #ef4444;
       --blue: #3b82f6;
     }}
     * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
     body {{
-      background: radial-gradient(circle at top, #131c31 0%, var(--bg) 60%);
+      background:
+        linear-gradient(to bottom, rgba(5, 8, 15, 0.55), rgba(5, 8, 15, 0.85)),
+        url("{BG_IMAGE_URL}") center center / cover no-repeat fixed,
+        radial-gradient(circle at top, #0f291e 0%, #06090f 70%);
       color: var(--text);
       min-height: 100vh;
       display: flex;
@@ -170,10 +264,12 @@ def dashboard():
       width: 100%;
       max-width: 540px;
       background: var(--card);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
       border: 1px solid var(--border);
-      border-radius: 20px;
+      border-radius: 22px;
       padding: 28px;
-      box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6);
+      box-shadow: 0 25px 60px rgba(0, 0, 0, 0.75);
     }}
     .header {{
       display: flex;
@@ -185,13 +281,13 @@ def dashboard():
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      background: rgba(16, 185, 129, 0.12);
-      color: var(--accent);
-      border: 1px solid rgba(16, 185, 129, 0.3);
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.4);
       padding: 6px 12px;
       border-radius: 999px;
       font-size: 12px;
-      font-weight: 600;
+      font-weight: 700;
       letter-spacing: 0.5px;
     }}
     .dot {{
@@ -207,61 +303,62 @@ def dashboard():
       100% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
     }}
     .title-area h1 {{
-      font-size: 24px;
-      font-weight: 700;
+      font-size: 25px;
+      font-weight: 800;
       letter-spacing: -0.5px;
+      text-shadow: 0 2px 10px rgba(0,0,0,0.5);
     }}
     .title-area p {{
       color: var(--muted);
-      font-size: 14px;
+      font-size: 13px;
       margin-top: 4px;
     }}
     .timer-box {{
-      background: #0b1120;
+      background: rgba(6, 10, 18, 0.65);
       border: 1px solid var(--border);
       border-radius: 16px;
-      padding: 20px;
+      padding: 18px;
       text-align: center;
-      margin: 20px 0;
+      margin: 18px 0;
     }}
     .timer-label {{
-      font-size: 12px;
+      font-size: 11px;
       text-transform: uppercase;
-      letter-spacing: 1px;
+      letter-spacing: 1.2px;
       color: var(--muted);
     }}
     .timer-value {{
       font-size: 44px;
       font-weight: 800;
       font-variant-numeric: tabular-nums;
-      margin: 6px 0;
+      margin: 4px 0;
       color: #fff;
     }}
     .progress-bar {{
       width: 100%;
       height: 6px;
-      background: #1f2937;
+      background: rgba(255, 255, 255, 0.12);
       border-radius: 999px;
       overflow: hidden;
-      margin-top: 12px;
+      margin-top: 10px;
     }}
     .progress-fill {{
       height: 100%;
       width: 100%;
-      background: linear-gradient(90deg, var(--blue), var(--accent));
+      background: linear-gradient(90deg, #059669, #34d399);
       transition: width 1s linear;
     }}
     .theatres {{
       display: flex;
       flex-direction: column;
       gap: 12px;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }}
     .theatre-card {{
-      background: #0b1120;
+      background: rgba(6, 10, 18, 0.65);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 16px;
+      padding: 15px;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -281,14 +378,35 @@ def dashboard():
       font-weight: 700;
     }}
     .status-waiting {{
-      background: rgba(156, 163, 175, 0.12);
+      background: rgba(255, 255, 255, 0.08);
       color: var(--muted);
     }}
     .status-open {{
-      background: rgba(239, 68, 68, 0.18);
-      color: #fca5a5;
-      border: 1px solid rgba(239, 68, 68, 0.4);
+      background: rgba(239, 68, 68, 0.25);
+      color: #fecaca;
+      border: 1px solid rgba(239, 68, 68, 0.5);
       text-decoration: none;
+    }}
+    .join-banner {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 18px;
+      font-size: 13px;
+    }}
+    .join-banner a {{
+      background: var(--accent);
+      color: #042f2e;
+      text-decoration: none;
+      font-weight: 700;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      white-space: nowrap;
     }}
     .footer {{
       display: flex;
@@ -297,22 +415,20 @@ def dashboard():
       font-size: 12px;
       color: var(--muted);
       border-top: 1px solid var(--border);
-      padding-top: 16px;
+      padding-top: 14px;
     }}
     button {{
-      background: var(--blue);
+      background: rgba(255, 255, 255, 0.14);
       color: white;
-      border: none;
+      border: 1px solid var(--border);
       padding: 8px 14px;
       border-radius: 8px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
     }}
-    button:disabled {{
-      opacity: 0.5;
-      cursor: not-allowed;
-    }}
+    button:hover {{ background: rgba(255, 255, 255, 0.22); }}
+    button:disabled {{ opacity: 0.5; cursor: not-allowed; }}
   </style>
 </head>
 <body>
@@ -320,7 +436,7 @@ def dashboard():
     <div class="header">
       <div class="title-area">
         <h1>🎯 {TARGET_KEYWORD}</h1>
-        <p>Chennai FDFS Ticket Radar</p>
+        <p>Chennai FDFS Radar • {sub_count} Subscriber(s)</p>
       </div>
       <div class="badge"><div class="dot"></div> LIVE 24/7</div>
     </div>
@@ -346,6 +462,11 @@ def dashboard():
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
+    </div>
+
+    <div class="join-banner">
+      <span>📲 Want instant alerts on your phone?</span>
+      <a href="https://t.me/spiave_notifyme_bot?start=join" target="_blank">Join Bot</a>
     </div>
 
     <div class="footer">
@@ -436,8 +557,8 @@ def cached_status():
 
 @app.get("/test-telegram")
 def test_telegram():
-    resp = send_telegram("✅ *Test Alert:* Your Spiave Ticket Tracker is connected to Telegram!")
-    return {"telegram_response": resp}
+    resp = broadcast_telegram("✅ *Test Alert:* Your Spiave Ticket Tracker is connected to all subscribers!")
+    return {"subscribers": len(get_subscribers()), "telegram_responses": resp}
 
 
 @app.get("/reset")
@@ -463,13 +584,15 @@ def run_checks():
                     f"📍 *Theatre:* {data['theatre']}\n\n"
                     f"🎟️ *Book Instantly:*\n{data['links']}"
                 )
-                tg_resp = send_telegram(msg)
-                if tg_resp.get("ok"):
+                tg_resps = broadcast_telegram(msg)
+                any_ok = any(r.get("response", {}).get("ok") for r in tg_resps)
+                if any_ok:
                     mark_alerted(state_key)
                     results.append({
                         "theatre": data["theatre"],
                         "status": "ALERT_SENT",
                         "matched": True,
+                        "subscribers_notified": len(tg_resps),
                         "primary_url": data["primary_url"],
                     })
                 else:
@@ -477,7 +600,7 @@ def run_checks():
                         "theatre": data["theatre"],
                         "status": "TELEGRAM_FAILED",
                         "matched": True,
-                        "detail": tg_resp,
+                        "detail": tg_resps,
                     })
             else:
                 results.append({
