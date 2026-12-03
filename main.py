@@ -391,6 +391,7 @@ def dashboard():
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 10px;
       background: rgba(16, 185, 129, 0.14);
       border: 1px solid rgba(16, 185, 129, 0.35);
       border-radius: 12px;
@@ -403,7 +404,7 @@ def dashboard():
       color: #042f2e;
       text-decoration: none;
       font-weight: 700;
-      padding: 6px 12px;
+      padding: 7px 13px;
       border-radius: 8px;
       font-size: 12px;
       white-space: nowrap;
@@ -465,8 +466,8 @@ def dashboard():
     </div>
 
     <div class="join-banner">
-      <span>📲 Want instant alerts on your phone?</span>
-      <a href="https://t.me/spiave_notifyme_bot?start=join" target="_blank">Join Bot</a>
+      <span>📲 Alerts: <b>@spiave_notifyme_bot</b></span>
+      <a href="tg://resolve?domain=spiave_notifyme_bot&start=join">Open Telegram</a>
     </div>
 
     <div class="footer">
