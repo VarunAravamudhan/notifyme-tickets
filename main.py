@@ -119,7 +119,7 @@ def broadcast_telegram(message: str) -> list[dict]:
 
 def check_district_cinema(cinema_id: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
     html = requests.get(url, headers=headers, timeout=15).text
     match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html)
@@ -142,6 +142,29 @@ def check_district_cinema(cinema_id: str, url: str, theatre_name: str, links: st
     return {
         "id": f"district_{cinema_id}",
         "theatre": theatre_name,
+        "source": "District",
+        "matched": matched,
+        "links": links,
+        "primary_url": primary_url,
+    }
+
+
+def check_bms_cinema(venue_code: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-IN,en;q=0.9",
+    }
+    html = requests.get(url, headers=headers, timeout=15).text
+    active_titles = re.findall(r'"EventTitle"\s*:\s*"([^"]+)"', html)
+    active_names = re.findall(r'"EventName"\s*:\s*"([^"]+)"', html)
+    all_active = list(dict.fromkeys(active_titles + active_names))
+    matched = any(TARGET_KEYWORD.lower() in title.lower() for title in all_active)
+
+    return {
+        "id": f"bms_{venue_code.lower()}",
+        "theatre": theatre_name,
+        "source": "BookMyShow",
         "matched": matched,
         "links": links,
         "primary_url": primary_url,
@@ -177,9 +200,36 @@ def check_rakki_ambattur() -> dict:
     )
 
 
+def check_gk_porur() -> dict:
+    bms_url = "https://in.bookmyshow.com/cinemas/chennai/gk-cinemas-rgb-laser-srl-4d-porur/buytickets/GKCP/"
+    return check_bms_cinema(
+        venue_code="GKCP",
+        url=bms_url,
+        theatre_name="GK Cinemas, Porur",
+        primary_url=bms_url,
+        links=(
+            f"• [BookMyShow]({bms_url})\n"
+            "• [GK Cinemas Official](https://www.gkcinemas.in/)"
+        ),
+    )
+
+
+def check_sb_poonamallee() -> dict:
+    bms_url = "https://in.bookmyshow.com/cinemas/chennai/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee/buytickets/SBTR/"
+    return check_bms_cinema(
+        venue_code="SBTR",
+        url=bms_url,
+        theatre_name="SB Cinemas, Poonamallee",
+        primary_url=bms_url,
+        links=f"• [BookMyShow]({bms_url})",
+    )
+
+
 CHECKERS = [
     check_inox_arcot,
     check_rakki_ambattur,
+    check_gk_porur,
+    check_sb_poonamallee,
 ]
 
 
@@ -208,7 +258,7 @@ async def telegram_webhook(request: Request):
             chat_id,
             f"🎯 *Welcome {first_name}!* You're subscribed to *Spiave Ticket Radar*.\n\n"
             f"Currently tracking: *{TARGET_KEYWORD}*\n"
-            "The second bookings open at *INOX Arcot Road* or *Rakki Cinemas Ambattur*, you'll get an instant alert here.\n\n"
+            "The second bookings open at *INOX Arcot Road*, *Rakki Ambattur*, *GK Cinemas Porur*, or *SB Cinemas Poonamallee*, you'll get an instant alert here.\n\n"
             "Send /stop anytime to mute alerts.",
         )
     elif text.startswith("/stop"):
@@ -274,14 +324,14 @@ def dashboard():
       -webkit-backdrop-filter: blur(3px);
       border: 1px solid var(--border);
       border-radius: 22px;
-      padding: 28px;
+      padding: 26px;
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
     }}
     .header {{
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 22px;
+      margin-bottom: 18px;
     }}
     .badge {{
       display: inline-flex;
@@ -325,9 +375,9 @@ def dashboard():
       background: var(--inner);
       border: 1px solid var(--border);
       border-radius: 16px;
-      padding: 18px;
+      padding: 16px;
       text-align: center;
-      margin: 18px 0;
+      margin: 16px 0;
     }}
     .timer-label {{
       font-size: 11px;
@@ -337,7 +387,7 @@ def dashboard():
       text-shadow: 0 1px 6px rgba(0, 0, 0, 0.95);
     }}
     .timer-value {{
-      font-size: 44px;
+      font-size: 42px;
       font-weight: 800;
       font-variant-numeric: tabular-nums;
       margin: 4px 0;
@@ -350,7 +400,7 @@ def dashboard():
       background: rgba(255, 255, 255, 0.24);
       border-radius: 999px;
       overflow: hidden;
-      margin-top: 10px;
+      margin-top: 8px;
     }}
     .progress-fill {{
       height: 100%;
@@ -361,14 +411,14 @@ def dashboard():
     .theatres {{
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      margin-bottom: 18px;
+      gap: 10px;
+      margin-bottom: 16px;
     }}
     .theatre-card {{
       background: var(--inner);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 15px;
+      padding: 13px 15px;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -388,6 +438,7 @@ def dashboard():
       border-radius: 8px;
       font-size: 12px;
       font-weight: 700;
+      white-space: nowrap;
     }}
     .status-waiting {{
       background: rgba(0, 0, 0, 0.35);
@@ -410,7 +461,7 @@ def dashboard():
       border: 1px solid rgba(16, 185, 129, 0.5);
       border-radius: 12px;
       padding: 12px 14px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
       font-size: 13px;
       text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
     }}
@@ -470,14 +521,28 @@ def dashboard():
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>INOX National, Arcot Road</h3>
-          <span>Virugambakkam • ID 1020773</span>
+          <span>District • Virugambakkam</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>Rakki Cinemas, Ambattur</h3>
-          <span>RGB Laser 4K • ID 1042635</span>
+          <span>District • RGB Laser 4K</span>
+        </div>
+        <span class="status-pill status-waiting">Loading...</span>
+      </div>
+      <div class="theatre-card">
+        <div class="theatre-info">
+          <h3>GK Cinemas, Porur</h3>
+          <span>BookMyShow • SRL 4D</span>
+        </div>
+        <span class="status-pill status-waiting">Loading...</span>
+      </div>
+      <div class="theatre-card">
+        <div class="theatre-info">
+          <h3>SB Cinemas, Poonamallee</h3>
+          <span>BookMyShow • 4K Atmos</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
@@ -503,6 +568,7 @@ def dashboard():
 
       container.innerHTML = data.results.map(item => {{
         const open = item.matched === true;
+        const src = item.source ? `${{item.source}} • ` : "";
         const statusHtml = open
           ? `<a href="${{item.primary_url || '#'}}" target="_blank" class="status-pill status-open">🚨 BOOK NOW</a>`
           : `<span class="status-pill status-waiting">NOT OPEN</span>`;
@@ -511,7 +577,7 @@ def dashboard():
           <div class="theatre-card">
             <div class="theatre-info">
               <h3>${{item.theatre || item.checker}}</h3>
-              <span>${{open ? 'Bookings live on District!' : 'Monitoring cinemaSessions'}}</span>
+              <span>${{open ? 'Bookings live now!' : src + 'Monitoring active shows'}}</span>
             </div>
             ${{statusHtml}}
           </div>
@@ -582,9 +648,10 @@ def test_telegram():
 
 @app.get("/reset")
 def reset_state():
-    clear_alerted(f"alerted:district_1020773:{TARGET_KEYWORD.lower()}")
-    clear_alerted(f"alerted:district_1042635:{TARGET_KEYWORD.lower()}")
-    clear_alerted(f"last_scan:{TARGET_KEYWORD.lower()}")
+    kw = TARGET_KEYWORD.lower()
+    for cid in ["district_1020773", "district_1042635", "bms_gkcp", "bms_sbtr"]:
+        clear_alerted(f"alerted:{cid}:{kw}")
+    clear_alerted(f"last_scan:{kw}")
     return {"status": "cleared"}
 
 
@@ -609,6 +676,7 @@ def run_checks():
                     mark_alerted(state_key)
                     results.append({
                         "theatre": data["theatre"],
+                        "source": data.get("source", ""),
                         "status": "ALERT_SENT",
                         "matched": True,
                         "subscribers_notified": len(tg_resps),
@@ -617,6 +685,7 @@ def run_checks():
                 else:
                     results.append({
                         "theatre": data["theatre"],
+                        "source": data.get("source", ""),
                         "status": "TELEGRAM_FAILED",
                         "matched": True,
                         "detail": tg_resps,
@@ -624,6 +693,7 @@ def run_checks():
             else:
                 results.append({
                     "theatre": data["theatre"],
+                    "source": data.get("source", ""),
                     "status": "CHECKED",
                     "matched": data["matched"],
                     "primary_url": data["primary_url"],
