@@ -240,36 +240,42 @@ def dashboard():
   <title>Spiave Radar • {TARGET_KEYWORD}</title>
   <style>
     :root {{
-      --card: rgba(9, 13, 22, 0.78);
-      --border: rgba(255, 255, 255, 0.14);
-      --text: #f9fafb;
-      --muted: #cbd5e1;
+      --card: rgba(9, 13, 22, 0.16);
+      --inner: rgba(6, 10, 18, 0.22);
+      --border: rgba(255, 255, 255, 0.28);
+      --text: #ffffff;
+      --muted: #f1f5f9;
       --accent: #10b981;
-      --blue: #3b82f6;
     }}
     * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
     body {{
-      background:
-        linear-gradient(to bottom, rgba(5, 8, 15, 0.55), rgba(5, 8, 15, 0.85)),
-        url("{BG_IMAGE_URL}") center center / cover no-repeat fixed,
-        radial-gradient(circle at top, #0f291e 0%, #06090f 70%);
+      background: #06090f;
       color: var(--text);
       min-height: 100vh;
       display: flex;
       justify-content: center;
       align-items: center;
       padding: 20px;
+      position: relative;
+      overflow-x: hidden;
+    }}
+    .bg-layer {{
+      position: fixed;
+      inset: 0;
+      background: url("{BG_IMAGE_URL}") center center / cover no-repeat;
+      filter: brightness(1.22) contrast(1.06);
+      z-index: -1;
     }}
     .container {{
       width: 100%;
       max-width: 540px;
       background: var(--card);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      backdrop-filter: blur(3px);
+      -webkit-backdrop-filter: blur(3px);
       border: 1px solid var(--border);
       border-radius: 22px;
       padding: 28px;
-      box-shadow: 0 25px 60px rgba(0, 0, 0, 0.75);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
     }}
     .header {{
       display: flex;
@@ -281,14 +287,15 @@ def dashboard():
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      background: rgba(16, 185, 129, 0.18);
-      color: #6ee7b7;
-      border: 1px solid rgba(16, 185, 129, 0.4);
+      background: rgba(16, 185, 129, 0.28);
+      color: #a7f3d0;
+      border: 1px solid rgba(16, 185, 129, 0.6);
       padding: 6px 12px;
       border-radius: 999px;
       font-size: 12px;
       font-weight: 700;
       letter-spacing: 0.5px;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
     }}
     .dot {{
       width: 8px;
@@ -298,7 +305,7 @@ def dashboard():
       animation: pulse 1.5s infinite;
     }}
     @keyframes pulse {{
-      0% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }}
+      0% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.8); }}
       70% {{ box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }}
       100% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
     }}
@@ -306,15 +313,16 @@ def dashboard():
       font-size: 25px;
       font-weight: 800;
       letter-spacing: -0.5px;
-      text-shadow: 0 2px 10px rgba(0,0,0,0.5);
+      text-shadow: 0 2px 10px rgba(0, 0, 0, 0.95), 0 0 20px rgba(0, 0, 0, 0.8);
     }}
     .title-area p {{
       color: var(--muted);
       font-size: 13px;
       margin-top: 4px;
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
     }}
     .timer-box {{
-      background: rgba(6, 10, 18, 0.65);
+      background: var(--inner);
       border: 1px solid var(--border);
       border-radius: 16px;
       padding: 18px;
@@ -326,6 +334,7 @@ def dashboard():
       text-transform: uppercase;
       letter-spacing: 1.2px;
       color: var(--muted);
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.95);
     }}
     .timer-value {{
       font-size: 44px;
@@ -333,11 +342,12 @@ def dashboard():
       font-variant-numeric: tabular-nums;
       margin: 4px 0;
       color: #fff;
+      text-shadow: 0 2px 14px rgba(0, 0, 0, 0.95), 0 0 24px rgba(0, 0, 0, 0.75);
     }}
     .progress-bar {{
       width: 100%;
       height: 6px;
-      background: rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.24);
       border-radius: 999px;
       overflow: hidden;
       margin-top: 10px;
@@ -355,7 +365,7 @@ def dashboard():
       margin-bottom: 18px;
     }}
     .theatre-card {{
-      background: rgba(6, 10, 18, 0.65);
+      background: var(--inner);
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 15px;
@@ -365,11 +375,13 @@ def dashboard():
     }}
     .theatre-info h3 {{
       font-size: 15px;
-      font-weight: 600;
+      font-weight: 700;
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
     }}
     .theatre-info span {{
       font-size: 12px;
       color: var(--muted);
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
     }}
     .status-pill {{
       padding: 6px 12px;
@@ -378,13 +390,15 @@ def dashboard():
       font-weight: 700;
     }}
     .status-waiting {{
-      background: rgba(255, 255, 255, 0.08);
-      color: var(--muted);
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      color: #ffffff;
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
     }}
     .status-open {{
-      background: rgba(239, 68, 68, 0.25);
+      background: rgba(239, 68, 68, 0.32);
       color: #fecaca;
-      border: 1px solid rgba(239, 68, 68, 0.5);
+      border: 1px solid rgba(239, 68, 68, 0.65);
       text-decoration: none;
     }}
     .join-banner {{
@@ -392,12 +406,13 @@ def dashboard():
       justify-content: space-between;
       align-items: center;
       gap: 10px;
-      background: rgba(16, 185, 129, 0.14);
-      border: 1px solid rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.22);
+      border: 1px solid rgba(16, 185, 129, 0.5);
       border-radius: 12px;
       padding: 12px 14px;
       margin-bottom: 18px;
       font-size: 13px;
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
     }}
     .join-banner a {{
       background: var(--accent);
@@ -408,6 +423,7 @@ def dashboard():
       border-radius: 8px;
       font-size: 12px;
       white-space: nowrap;
+      text-shadow: none;
     }}
     .footer {{
       display: flex;
@@ -417,9 +433,10 @@ def dashboard():
       color: var(--muted);
       border-top: 1px solid var(--border);
       padding-top: 14px;
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
     }}
     button {{
-      background: rgba(255, 255, 255, 0.14);
+      background: rgba(0, 0, 0, 0.42);
       color: white;
       border: 1px solid var(--border);
       padding: 8px 14px;
@@ -428,11 +445,12 @@ def dashboard():
       font-weight: 600;
       cursor: pointer;
     }}
-    button:hover {{ background: rgba(255, 255, 255, 0.22); }}
+    button:hover {{ background: rgba(255, 255, 255, 0.25); }}
     button:disabled {{ opacity: 0.5; cursor: not-allowed; }}
   </style>
 </head>
 <body>
+  <div class="bg-layer"></div>
   <div class="container">
     <div class="header">
       <div class="title-area">
