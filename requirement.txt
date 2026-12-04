@@ -2,3 +2,4 @@ fastapi
 uvicorn
 requests
 curl_cffi
+pywebpush

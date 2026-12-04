@@ -4,8 +4,9 @@ import re
 from datetime import datetime, timezone, timedelta
 import requests
 from curl_cffi import requests as curl_requests
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from pywebpush import webpush, WebPushException
 
 app = FastAPI()
 
@@ -13,8 +14,12 @@ BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 CHAT_ID = (os.getenv("CHAT_ID") or "").strip()
 UPSTASH_URL = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip()
 UPSTASH_TOKEN = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
-TARGET_KEYWORD = (os.getenv("TARGET_KEYWORD") or "DOOMSDAY").strip()
+DEFAULT_KEYWORD = (os.getenv("TARGET_KEYWORD") or "DOOMSDAY").strip()
 BG_IMAGE_URL = (os.getenv("BG_IMAGE_URL") or "/bg.jpg").strip()
+ADMIN_PIN = (os.getenv("ADMIN_PIN") or "1234").strip()
+VAPID_PUBLIC_KEY = (os.getenv("VAPID_PUBLIC_KEY") or "").strip()
+VAPID_PRIVATE_KEY = (os.getenv("VAPID_PRIVATE_KEY") or "").strip()
+VAPID_CLAIMS = {"sub": "mailto:admin@spiave.in"}
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -38,6 +43,23 @@ def redis_set(key: str, value: str):
         data=value.encode("utf-8"),
         timeout=10,
     )
+
+
+def redis_del(key: str):
+    if not UPSTASH_URL or not UPSTASH_TOKEN:
+        return
+    requests.get(
+        f"{UPSTASH_URL}/del/{key}",
+        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+        timeout=10,
+    )
+
+
+def get_active_keyword() -> str:
+    saved = redis_get("config:active_keyword")
+    if saved and saved.strip():
+        return saved.strip()
+    return DEFAULT_KEYWORD
 
 
 def add_subscriber(chat_id: str):
@@ -75,22 +97,45 @@ def get_subscribers() -> list[str]:
     return list(subs)
 
 
+def add_web_push_sub(sub_json: str):
+    if not UPSTASH_URL or not UPSTASH_TOKEN or not sub_json:
+        return
+    requests.post(
+        f"{UPSTASH_URL}/sadd/web_push_subs",
+        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+        data=sub_json.encode("utf-8"),
+        timeout=10,
+    )
+
+
+def remove_web_push_sub(sub_json: str):
+    if not UPSTASH_URL or not UPSTASH_TOKEN or not sub_json:
+        return
+    requests.post(
+        f"{UPSTASH_URL}/srem/web_push_subs",
+        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+        data=sub_json.encode("utf-8"),
+        timeout=10,
+    )
+
+
+def get_web_push_subs() -> list[str]:
+    if not UPSTASH_URL or not UPSTASH_TOKEN:
+        return []
+    res = requests.get(
+        f"{UPSTASH_URL}/smembers/web_push_subs",
+        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+        timeout=10,
+    ).json()
+    return res.get("result") or []
+
+
 def already_alerted(key: str) -> bool:
     return redis_get(key) == "1"
 
 
 def mark_alerted(key: str):
     redis_set(key, "1")
-
-
-def clear_alerted(key: str):
-    if not UPSTASH_URL or not UPSTASH_TOKEN:
-        return
-    requests.get(
-        f"{UPSTASH_URL}/del/{key}",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        timeout=10,
-    )
 
 
 def send_telegram_to(chat_id: str, message: str) -> dict:
@@ -118,7 +163,31 @@ def broadcast_telegram(message: str) -> list[dict]:
     return responses
 
 
-def check_district_cinema(cinema_id: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
+def broadcast_web_push(title: str, body: str, url: str) -> list[dict]:
+    if not VAPID_PRIVATE_KEY or not VAPID_PUBLIC_KEY:
+        return []
+    results = []
+    payload = json.dumps({"title": title, "body": body, "url": url})
+    for raw_sub in get_web_push_subs():
+        try:
+            sub_info = json.loads(raw_sub)
+            webpush(
+                subscription_info=sub_info,
+                data=payload,
+                vapid_private_key=VAPID_PRIVATE_KEY,
+                vapid_claims=VAPID_CLAIMS,
+            )
+            results.append({"endpoint": sub_info.get("endpoint", "")[:40], "ok": True})
+        except WebPushException as ex:
+            if ex.response is not None and ex.response.status_code in (404, 410):
+                remove_web_push_sub(raw_sub)
+            results.append({"ok": False, "error": str(ex)})
+        except Exception as e:
+            results.append({"ok": False, "error": str(e)})
+    return results
+
+
+def check_district_cinema(keyword: str, cinema_id: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
@@ -138,7 +207,7 @@ def check_district_cinema(cinema_id: str, url: str, theatre_name: str, links: st
     )
 
     session_blob = json.dumps(cinema_sessions)
-    matched = TARGET_KEYWORD.lower() in session_blob.lower()
+    matched = keyword.lower() in session_blob.lower()
 
     return {
         "id": f"district_{cinema_id}",
@@ -150,7 +219,7 @@ def check_district_cinema(cinema_id: str, url: str, theatre_name: str, links: st
     }
 
 
-def check_bms_cinema(venue_code: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
+def check_bms_cinema(keyword: str, venue_code: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-IN,en;q=0.9",
@@ -183,7 +252,7 @@ def check_bms_cinema(venue_code: str, url: str, theatre_name: str, links: str, p
     if not all_active:
         raise ValueError(f"No shows parsed (len={len(html)})")
 
-    matched = any(TARGET_KEYWORD.lower() in title.lower() for title in all_active)
+    matched = any(keyword.lower() in title.lower() for title in all_active)
 
     return {
         "id": f"bms_{venue_code.lower()}",
@@ -195,9 +264,10 @@ def check_bms_cinema(venue_code: str, url: str, theatre_name: str, links: str, p
     }
 
 
-def check_inox_arcot() -> dict:
+def check_inox_arcot(keyword: str) -> dict:
     district_url = "https://www.district.in/movies/inox-national-virugambakkam-chennai-CD1020773"
     return check_district_cinema(
+        keyword=keyword,
         cinema_id="1020773",
         url=district_url,
         theatre_name="INOX National, Arcot Road",
@@ -210,9 +280,10 @@ def check_inox_arcot() -> dict:
     )
 
 
-def check_rakki_ambattur() -> dict:
+def check_rakki_ambattur(keyword: str) -> dict:
     district_url = "https://www.district.in/movies/rakki-rgb-laser-4k-ambattur-CD1042635"
     return check_district_cinema(
+        keyword=keyword,
         cinema_id="1042635",
         url=district_url,
         theatre_name="Rakki Cinemas, Ambattur",
@@ -224,9 +295,10 @@ def check_rakki_ambattur() -> dict:
     )
 
 
-def check_gk_porur() -> dict:
+def check_gk_porur(keyword: str) -> dict:
     bms_url = "https://in.bookmyshow.com/cinemas/chennai/gk-cinemas-rgb-laser-srl-4d-porur/buytickets/GKCP/"
     return check_bms_cinema(
+        keyword=keyword,
         venue_code="GKCP",
         url=bms_url,
         theatre_name="GK Cinemas, Porur",
@@ -238,9 +310,10 @@ def check_gk_porur() -> dict:
     )
 
 
-def check_sb_poonamallee() -> dict:
+def check_sb_poonamallee(keyword: str) -> dict:
     bms_url = "https://in.bookmyshow.com/cinemas/chennai/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee/buytickets/SBTR/"
     return check_bms_cinema(
+        keyword=keyword,
         venue_code="SBTR",
         url=bms_url,
         theatre_name="SB Cinemas, Poonamallee",
@@ -264,6 +337,65 @@ def serve_background():
     return HTMLResponse(status_code=404, content="No bg.jpg uploaded")
 
 
+@app.get("/sw.js")
+def service_worker():
+    js = """
+self.addEventListener("push", function(event) {
+  let data = { title: "Spiave Ticket Radar", body: "Bookings are open!", url: "https://spiave.in" };
+  if (event.data) {
+    try { data = Object.assign(data, event.data.json()); } catch (e) {}
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title, {
+      body: data.body,
+      icon: "/bg.jpg",
+      badge: "/bg.jpg",
+      vibrate: [200, 100, 200],
+      data: { url: data.url }
+    })
+  );
+});
+
+self.addEventListener("notificationclick", function(event) {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || "https://spiave.in";
+  event.waitUntil(clients.openWindow(targetUrl));
+});
+"""
+    return Response(content=js, media_type="application/javascript")
+
+
+@app.post("/push/subscribe")
+async def push_subscribe(request: Request):
+    body = await request.json()
+    if not body or not body.get("endpoint"):
+        raise HTTPException(status_code=400, detail="Invalid push subscription")
+    add_web_push_sub(json.dumps(body, sort_keys=True))
+    return {"ok": True, "web_subscribers": len(get_web_push_subs())}
+
+
+@app.post("/admin/keyword")
+async def update_keyword(request: Request):
+    body = await request.json()
+    pin = str(body.get("pin") or "").strip()
+    new_kw = str(body.get("keyword") or "").strip()
+
+    if not ADMIN_PIN or pin != ADMIN_PIN:
+        raise HTTPException(status_code=401, detail="Invalid Admin PIN")
+    if not new_kw:
+        raise HTTPException(status_code=400, detail="Keyword cannot be empty")
+
+    old_kw = get_active_keyword().lower()
+    for cid in ["district_1020773", "district_1042635", "bms_gkcp", "bms_sbtr"]:
+        redis_del(f"alerted:{cid}:{old_kw}")
+        redis_del(f"alerted:{cid}:{new_kw.lower()}")
+    redis_del(f"last_scan:{old_kw}")
+    redis_del(f"last_scan:{new_kw.lower()}")
+
+    redis_set("config:active_keyword", new_kw)
+    return {"ok": True, "keyword": new_kw}
+
+
 @app.post("/telegram-webhook")
 async def telegram_webhook(request: Request):
     update = await request.json()
@@ -272,6 +404,7 @@ async def telegram_webhook(request: Request):
     chat_id = str(chat.get("id") or "")
     first_name = chat.get("first_name") or "Friend"
     text = (message.get("text") or "").strip().lower()
+    active_kw = get_active_keyword()
 
     if not chat_id:
         return {"ok": True}
@@ -281,7 +414,7 @@ async def telegram_webhook(request: Request):
         send_telegram_to(
             chat_id,
             f"🎯 *Welcome {first_name}!* You're subscribed to *Spiave Ticket Radar*.\n\n"
-            f"Currently tracking: *{TARGET_KEYWORD}*\n"
+            f"Currently tracking: *{active_kw}*\n"
             "The second bookings open at *INOX Arcot Road*, *Rakki Ambattur*, *GK Cinemas Porur*, or *SB Cinemas Poonamallee*, you'll get an instant alert here.\n\n"
             "Send /stop anytime to mute alerts.",
         )
@@ -305,13 +438,15 @@ def setup_webhook():
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
-    sub_count = len(get_subscribers())
+    active_kw = get_active_keyword()
+    tg_count = len(get_subscribers())
+    web_count = len(get_web_push_subs())
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Spiave Radar • {TARGET_KEYWORD}</title>
+  <title>Spiave Radar • {active_kw}</title>
   <style>
     :root {{
       --card: rgba(9, 13, 22, 0.16);
@@ -354,8 +489,15 @@ def dashboard():
     .header {{
       display: flex;
       justify-content: space-between;
-      align-items: center;
+      align-items: flex-start;
+      gap: 10px;
       margin-bottom: 18px;
+    }}
+    .badge-group {{
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
     }}
     .badge {{
       display: inline-flex;
@@ -391,9 +533,19 @@ def dashboard():
     }}
     .title-area p {{
       color: var(--muted);
-      font-size: 13px;
+      font-size: 12px;
       margin-top: 4px;
       text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
+    }}
+    .admin-btn {{
+      background: rgba(0, 0, 0, 0.45);
+      color: #e2e8f0;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
     }}
     .timer-box {{
       background: var(--inner);
@@ -482,28 +634,31 @@ def dashboard():
       color: #fde68a;
       border: 1px solid rgba(245, 158, 11, 0.6);
     }}
-    .join-banner {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
+    .alert-grid {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
       gap: 10px;
-      background: rgba(16, 185, 129, 0.22);
-      border: 1px solid rgba(16, 185, 129, 0.5);
-      border-radius: 12px;
-      padding: 12px 14px;
       margin-bottom: 16px;
-      font-size: 13px;
-      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
     }}
-    .join-banner a {{
+    .alert-btn {{
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 6px;
+      padding: 11px 12px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid rgba(16, 185, 129, 0.55);
+      background: rgba(16, 185, 129, 0.24);
+      color: #ffffff;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
+    }}
+    .alert-btn.primary {{
       background: var(--accent);
       color: #042f2e;
-      text-decoration: none;
-      font-weight: 700;
-      padding: 7px 13px;
-      border-radius: 8px;
-      font-size: 12px;
-      white-space: nowrap;
       text-shadow: none;
     }}
     .footer {{
@@ -516,7 +671,7 @@ def dashboard():
       padding-top: 14px;
       text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
     }}
-    button {{
+    .scan-btn {{
       background: rgba(0, 0, 0, 0.42);
       color: white;
       border: 1px solid var(--border);
@@ -526,8 +681,8 @@ def dashboard():
       font-weight: 600;
       cursor: pointer;
     }}
-    button:hover {{ background: rgba(255, 255, 255, 0.25); }}
-    button:disabled {{ opacity: 0.5; cursor: not-allowed; }}
+    .scan-btn:hover {{ background: rgba(255, 255, 255, 0.25); }}
+    .scan-btn:disabled {{ opacity: 0.5; cursor: not-allowed; }}
   </style>
 </head>
 <body>
@@ -535,10 +690,13 @@ def dashboard():
   <div class="container">
     <div class="header">
       <div class="title-area">
-        <h1>🎯 {TARGET_KEYWORD}</h1>
-        <p>Chennai FDFS Radar • {sub_count} Subscriber(s)</p>
+        <h1 id="movie-title">🎯 {active_kw}</h1>
+        <p>Chennai FDFS Radar • {tg_count} Telegram • {web_count} Web</p>
       </div>
-      <div class="badge"><div class="dot"></div> LIVE 24/7</div>
+      <div class="badge-group">
+        <div class="badge"><div class="dot"></div> LIVE 24/7</div>
+        <button class="admin-btn" onclick="changeMovie()">🔒 Change Movie</button>
+      </div>
     </div>
 
     <div class="timer-box">
@@ -578,23 +736,98 @@ def dashboard():
       </div>
     </div>
 
-    <div class="join-banner">
-      <span>📲 Alerts: <b>@spiave_notifyme_bot</b></span>
-      <a href="tg://resolve?domain=spiave_notifyme_bot&start=join">Open Telegram</a>
+    <div class="alert-grid">
+      <button class="alert-btn primary" id="web-push-btn" onclick="enableWebPush()">🔔 Enable Web Alerts</button>
+      <a class="alert-btn" href="tg://resolve?domain=spiave_notifyme_bot&start=join">✈️ Join Telegram Bot</a>
     </div>
 
     <div class="footer">
       <span id="last-checked">Last scan: syncing...</span>
-      <button id="scan-btn" onclick="triggerScan(true)">Scan Now</button>
+      <button class="scan-btn" id="scan-btn" onclick="triggerScan(true)">Scan Now</button>
     </div>
   </div>
 
   <script>
+    const VAPID_PUBLIC_KEY = "{VAPID_PUBLIC_KEY}";
     let seconds = 60;
+
+    function urlBase64ToUint8Array(base64String) {{
+      const padding = "=".repeat((4 - base64String.length % 4) % 4);
+      const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+      const rawData = window.atob(base64);
+      const outputArray = new Uint8Array(rawData.length);
+      for (let i = 0; i < rawData.length; ++i) {{
+        outputArray[i] = rawData.charCodeAt(i);
+      }}
+      return outputArray;
+    }}
+
+    async function enableWebPush() {{
+      const btn = document.getElementById("web-push-btn");
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) {{
+        alert("Web Push is not supported in this browser. On iPhone, tap Share -> Add to Home Screen first.");
+        return;
+      }}
+      if (!VAPID_PUBLIC_KEY) {{
+        alert("VAPID_PUBLIC_KEY is not configured on the server yet.");
+        return;
+      }}
+      try {{
+        btn.textContent = "⏳ Enabling...";
+        const perm = await Notification.requestPermission();
+        if (perm !== "granted") {{
+          btn.textContent = "🔕 Permission Denied";
+          return;
+        }}
+        const reg = await navigator.serviceWorker.register("/sw.js");
+        await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.subscribe({{
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
+        }});
+        const res = await fetch("/push/subscribe", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify(sub)
+        }});
+        if (res.ok) {{
+          btn.textContent = "✅ Web Alerts Active";
+        }}
+      }} catch (e) {{
+        alert("Push setup error: " + e.message);
+        btn.textContent = "🔔 Enable Web Alerts";
+      }}
+    }}
+
+    async function changeMovie() {{
+      const newMovie = prompt("Enter new movie keyword to track (e.g. DOOMSDAY, RAMAYANA):");
+      if (!newMovie || !newMovie.trim()) return;
+      const pin = prompt("Enter Admin PIN:");
+      if (!pin) return;
+
+      const res = await fetch("/admin/keyword", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ keyword: newMovie.trim(), pin: pin.trim() }})
+      }});
+      if (res.status === 401) {{
+        alert("❌ Wrong Admin PIN!");
+        return;
+      }}
+      if (!res.ok) {{
+        alert("Failed to update movie.");
+        return;
+      }}
+      document.getElementById("movie-title").textContent = "🎯 " + newMovie.trim();
+      await triggerScan(true);
+    }}
 
     function renderResults(data) {{
       const container = document.getElementById("theatres");
       if (!data || !data.results) return;
+      if (data.keyword) {{
+        document.getElementById("movie-title").textContent = "🎯 " + data.keyword;
+      }}
 
       container.innerHTML = data.results.map(item => {{
         const open = item.matched === true;
@@ -653,6 +886,10 @@ def dashboard():
       }}
     }}
 
+    if ("Notification" in window && Notification.permission === "granted") {{
+      document.getElementById("web-push-btn").textContent = "✅ Web Alerts Active";
+    }}
+
     setInterval(() => {{
       seconds--;
       if (seconds <= 0) {{
@@ -672,44 +909,66 @@ def dashboard():
 
 @app.get("/status")
 def cached_status():
-    raw = redis_get(f"last_scan:{TARGET_KEYWORD.lower()}")
+    kw = get_active_keyword()
+    raw = redis_get(f"last_scan:{kw.lower()}")
     if raw:
         return json.loads(raw)
     return run_checks()
 
 
-@app.get("/test-telegram")
-def test_telegram():
-    resp = broadcast_telegram("✅ *Test Alert:* Your Spiave Ticket Tracker is connected to all subscribers!")
-    return {"subscribers": len(get_subscribers()), "telegram_responses": resp}
+@app.get("/test-notifications")
+def test_notifications():
+    kw = get_active_keyword()
+    tg_resp = broadcast_telegram(f"✅ *Test Alert:* Spiave Ticket Radar ({kw}) is live on Telegram & Web!")
+    web_resp = broadcast_web_push(
+        title=f"🎯 Spiave Radar ({kw})",
+        body="Test alert! Website push notifications are active.",
+        url="https://spiave.in",
+    )
+    return {
+        "keyword": kw,
+        "telegram_subscribers": len(get_subscribers()),
+        "web_subscribers": len(get_web_push_subs()),
+        "telegram_responses": tg_resp,
+        "web_responses": web_resp,
+    }
 
 
 @app.get("/reset")
 def reset_state():
-    kw = TARGET_KEYWORD.lower()
+    kw = get_active_keyword().lower()
     for cid in ["district_1020773", "district_1042635", "bms_gkcp", "bms_sbtr"]:
-        clear_alerted(f"alerted:{cid}:{kw}")
-    clear_alerted(f"last_scan:{kw}")
-    return {"status": "cleared"}
+        redis_del(f"alerted:{cid}:{kw}")
+    redis_del(f"last_scan:{kw}")
+    return {"status": "cleared", "keyword": get_active_keyword()}
 
 
 @app.get("/check")
 def run_checks():
+    kw = get_active_keyword()
     results = []
     for theatre_name, source_name, checker in CHECKERS:
         try:
-            data = checker()
-            state_key = f"alerted:{data['id']}:{TARGET_KEYWORD.lower()}"
+            data = checker(kw)
+            state_key = f"alerted:{data['id']}:{kw.lower()}"
 
             if data["matched"] and not already_alerted(state_key):
                 msg = (
                     f"🚨 *BOOKINGS OPEN!* 🚨\n\n"
-                    f"🎬 *Movie:* {TARGET_KEYWORD}\n"
+                    f"🎬 *Movie:* {kw}\n"
                     f"📍 *Theatre:* {data['theatre']}\n\n"
                     f"🎟️ *Book Instantly:*\n{data['links']}"
                 )
                 tg_resps = broadcast_telegram(msg)
-                any_ok = any(r.get("response", {}).get("ok") for r in tg_resps)
+                web_resps = broadcast_web_push(
+                    title=f"🚨 {kw} OPEN at {data['theatre']}!",
+                    body="Tap now to book tickets immediately.",
+                    url=data["primary_url"],
+                )
+                any_ok = (
+                    any(r.get("response", {}).get("ok") for r in tg_resps)
+                    or any(r.get("ok") for r in web_resps)
+                )
                 if any_ok:
                     mark_alerted(state_key)
                     results.append({
@@ -717,16 +976,18 @@ def run_checks():
                         "source": source_name,
                         "status": "ALERT_SENT",
                         "matched": True,
-                        "subscribers_notified": len(tg_resps),
+                        "telegram_notified": len(tg_resps),
+                        "web_notified": len(web_resps),
                         "primary_url": data["primary_url"],
                     })
                 else:
                     results.append({
                         "theatre": data["theatre"],
                         "source": source_name,
-                        "status": "TELEGRAM_FAILED",
+                        "status": "NOTIFICATION_FAILED",
                         "matched": True,
-                        "detail": tg_resps,
+                        "telegram_detail": tg_resps,
+                        "web_detail": web_resps,
                     })
             else:
                 results.append({
@@ -744,9 +1005,9 @@ def run_checks():
             })
 
     payload = {
-        "keyword": TARGET_KEYWORD,
+        "keyword": kw,
         "checked_at": datetime.now(IST).strftime("%I:%M:%S %p IST"),
         "results": results,
     }
-    redis_set(f"last_scan:{TARGET_KEYWORD.lower()}", json.dumps(payload))
+    redis_set(f"last_scan:{kw.lower()}", json.dumps(payload))
     return payload
