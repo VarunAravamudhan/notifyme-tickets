@@ -3,6 +3,7 @@ import os
 import re
 from datetime import datetime, timezone, timedelta
 import requests
+from curl_cffi import requests as curl_requests
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
@@ -151,14 +152,37 @@ def check_district_cinema(cinema_id: str, url: str, theatre_name: str, links: st
 
 def check_bms_cinema(venue_code: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-IN,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
     }
-    html = requests.get(url, headers=headers, timeout=15).text
+    html = ""
+    last_status = 0
+
+    for profile in ["chrome124", "chrome131", "safari17_0"]:
+        with curl_requests.Session(impersonate=profile) as s:
+            s.get("https://in.bookmyshow.com/explore/home/chennai", headers=headers, timeout=15)
+            resp = s.get(
+                url,
+                headers={**headers, "Referer": "https://in.bookmyshow.com/explore/home/chennai"},
+                timeout=20,
+            )
+            last_status = resp.status_code
+            if resp.status_code == 200 and "Just a moment" not in resp.text and "cf-browser-verification" not in resp.text:
+                html = resp.text
+                break
+
+    if not html:
+        raise ValueError(f"BMS HTTP {last_status}")
+
     active_titles = re.findall(r'"EventTitle"\s*:\s*"([^"]+)"', html)
     active_names = re.findall(r'"EventName"\s*:\s*"([^"]+)"', html)
-    all_active = list(dict.fromkeys(active_titles + active_names))
+    chennai_links = re.findall(r'href="/movies/chennai/([^"/]+)/ET\d+"', html)
+
+    all_active = list(dict.fromkeys(active_titles + active_names + chennai_links))
+    if not all_active:
+        raise ValueError(f"No shows parsed (len={len(html)})")
+
     matched = any(TARGET_KEYWORD.lower() in title.lower() for title in all_active)
 
     return {
@@ -226,10 +250,10 @@ def check_sb_poonamallee() -> dict:
 
 
 CHECKERS = [
-    check_inox_arcot,
-    check_rakki_ambattur,
-    check_gk_porur,
-    check_sb_poonamallee,
+    ("INOX National, Arcot Road", "District", check_inox_arcot),
+    ("Rakki Cinemas, Ambattur", "District", check_rakki_ambattur),
+    ("GK Cinemas, Porur", "BookMyShow", check_gk_porur),
+    ("SB Cinemas, Poonamallee", "BookMyShow", check_sb_poonamallee),
 ]
 
 
@@ -422,6 +446,7 @@ def dashboard():
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 10px;
     }}
     .theatre-info h3 {{
       font-size: 15px;
@@ -451,6 +476,11 @@ def dashboard():
       color: #fecaca;
       border: 1px solid rgba(239, 68, 68, 0.65);
       text-decoration: none;
+    }}
+    .status-err {{
+      background: rgba(245, 158, 11, 0.28);
+      color: #fde68a;
+      border: 1px solid rgba(245, 158, 11, 0.6);
     }}
     .join-banner {{
       display: flex;
@@ -568,16 +598,24 @@ def dashboard():
 
       container.innerHTML = data.results.map(item => {{
         const open = item.matched === true;
+        const hasErr = Boolean(item.error);
         const src = item.source ? `${{item.source}} • ` : "";
-        const statusHtml = open
-          ? `<a href="${{item.primary_url || '#'}}" target="_blank" class="status-pill status-open">🚨 BOOK NOW</a>`
-          : `<span class="status-pill status-waiting">NOT OPEN</span>`;
+        let statusHtml = `<span class="status-pill status-waiting">NOT OPEN</span>`;
+        let subText = src + "Monitoring active shows";
+
+        if (hasErr) {{
+          statusHtml = `<span class="status-pill status-err">⚠️ BLOCKED</span>`;
+          subText = src + item.error;
+        }} else if (open) {{
+          statusHtml = `<a href="${{item.primary_url || '#'}}" target="_blank" class="status-pill status-open">🚨 BOOK NOW</a>`;
+          subText = "Bookings live now!";
+        }}
 
         return `
           <div class="theatre-card">
             <div class="theatre-info">
               <h3>${{item.theatre || item.checker}}</h3>
-              <span>${{open ? 'Bookings live now!' : src + 'Monitoring active shows'}}</span>
+              <span>${{subText}}</span>
             </div>
             ${{statusHtml}}
           </div>
@@ -658,7 +696,7 @@ def reset_state():
 @app.get("/check")
 def run_checks():
     results = []
-    for checker in CHECKERS:
+    for theatre_name, source_name, checker in CHECKERS:
         try:
             data = checker()
             state_key = f"alerted:{data['id']}:{TARGET_KEYWORD.lower()}"
@@ -676,7 +714,7 @@ def run_checks():
                     mark_alerted(state_key)
                     results.append({
                         "theatre": data["theatre"],
-                        "source": data.get("source", ""),
+                        "source": source_name,
                         "status": "ALERT_SENT",
                         "matched": True,
                         "subscribers_notified": len(tg_resps),
@@ -685,7 +723,7 @@ def run_checks():
                 else:
                     results.append({
                         "theatre": data["theatre"],
-                        "source": data.get("source", ""),
+                        "source": source_name,
                         "status": "TELEGRAM_FAILED",
                         "matched": True,
                         "detail": tg_resps,
@@ -693,13 +731,17 @@ def run_checks():
             else:
                 results.append({
                     "theatre": data["theatre"],
-                    "source": data.get("source", ""),
+                    "source": source_name,
                     "status": "CHECKED",
                     "matched": data["matched"],
                     "primary_url": data["primary_url"],
                 })
         except Exception as e:
-            results.append({"checker": checker.__name__, "error": str(e)})
+            results.append({
+                "theatre": theatre_name,
+                "source": source_name,
+                "error": str(e),
+            })
 
     payload = {
         "keyword": TARGET_KEYWORD,
