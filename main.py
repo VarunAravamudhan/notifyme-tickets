@@ -15,6 +15,7 @@ CHAT_ID = (os.getenv("CHAT_ID") or "").strip()
 UPSTASH_URL = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip()
 UPSTASH_TOKEN = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
 DEFAULT_KEYWORD = (os.getenv("TARGET_KEYWORD") or "DOOMSDAY").strip()
+DEFAULT_DATE = (os.getenv("TARGET_DATE") or "2026-12-17").strip()
 BG_IMAGE_URL = (os.getenv("BG_IMAGE_URL") or "/bg.jpg").strip()
 ADMIN_PIN = (os.getenv("ADMIN_PIN") or "1234").strip()
 VAPID_PUBLIC_KEY = (os.getenv("VAPID_PUBLIC_KEY") or "").strip()
@@ -60,6 +61,13 @@ def get_active_keyword() -> str:
     if saved and saved.strip():
         return saved.strip()
     return DEFAULT_KEYWORD
+
+
+def get_active_date() -> str:
+    saved = redis_get("config:active_date")
+    if saved and saved.strip():
+        return saved.strip()
+    return DEFAULT_DATE
 
 
 def add_subscriber(chat_id: str):
@@ -187,11 +195,12 @@ def broadcast_web_push(title: str, body: str, url: str) -> list[dict]:
     return results
 
 
-def check_district_cinema(keyword: str, cinema_id: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
+def check_district_cinema(keyword: str, target_date: str, cinema_id: str, base_url: str, theatre_name: str, links: str, primary_url: str) -> dict:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
-    html = requests.get(url, headers=headers, timeout=15).text
+    dated_url = f"{base_url}?fromdate={target_date}"
+    html = requests.get(dated_url, headers=headers, timeout=15).text
     match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html)
     if not match:
         raise ValueError("Could not find __NEXT_DATA__ in page")
@@ -219,12 +228,14 @@ def check_district_cinema(keyword: str, cinema_id: str, url: str, theatre_name: 
     }
 
 
-def check_bms_cinema(keyword: str, venue_code: str, url: str, theatre_name: str, links: str, primary_url: str) -> dict:
+def check_bms_cinema(keyword: str, target_date: str, venue_code: str, base_url: str, theatre_name: str, links: str, primary_url: str) -> dict:
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-IN,en;q=0.9",
         "Upgrade-Insecure-Requests": "1",
     }
+    bms_date = target_date.replace("-", "")
+    dated_url = f"{base_url.rstrip('/')}/{bms_date}"
     html = ""
     last_status = 0
 
@@ -232,7 +243,7 @@ def check_bms_cinema(keyword: str, venue_code: str, url: str, theatre_name: str,
         with curl_requests.Session(impersonate=profile) as s:
             s.get("https://in.bookmyshow.com/explore/home/chennai", headers=headers, timeout=15)
             resp = s.get(
-                url,
+                dated_url,
                 headers={**headers, "Referer": "https://in.bookmyshow.com/explore/home/chennai"},
                 timeout=20,
             )
@@ -264,66 +275,96 @@ def check_bms_cinema(keyword: str, venue_code: str, url: str, theatre_name: str,
     }
 
 
-def check_inox_arcot(keyword: str) -> dict:
+def check_inox_arcot(keyword: str, target_date: str) -> dict:
+    bms_date = target_date.replace("-", "")
     district_url = "https://www.district.in/movies/inox-national-virugambakkam-chennai-CD1020773"
-    return check_district_cinema(
-        keyword=keyword,
-        cinema_id="1020773",
-        url=district_url,
-        theatre_name="INOX National, Arcot Road",
-        primary_url=district_url,
-        links=(
-            f"• [District by Zomato]({district_url})\n"
-            "• [PVR INOX Official](https://www.pvrcinemas.com/cinemasessions/Chennai/INOX-National,Virugambakkam-Chennai/28)\n"
-            "• [BookMyShow](https://in.bookmyshow.com/cinemas/chennai/inox-national-arcot-road/buytickets/FMCN/)"
-        ),
+    bms_url = "https://in.bookmyshow.com/cinemas/chennai/inox-national-arcot-road/buytickets/FMCN"
+    pvr_url = "https://www.pvrinox.com/moviesessions/chennai/avengers-doomsday/35312"
+    links = (
+        f"• [PVR INOX Official]({pvr_url})\n"
+        f"• [BookMyShow ({target_date})]({bms_url}/{bms_date})\n"
+        f"• [District ({target_date})]({district_url}?fromdate={target_date})"
     )
+    res = check_district_cinema(
+        keyword=keyword,
+        target_date=target_date,
+        cinema_id="1020773",
+        base_url=district_url,
+        theatre_name="INOX National, Arcot Road",
+        primary_url=f"{bms_url}/{bms_date}",
+        links=links,
+    )
+    if not res["matched"]:
+        try:
+            bms_res = check_bms_cinema(
+                keyword=keyword,
+                target_date=target_date,
+                venue_code="FMCN",
+                base_url=bms_url,
+                theatre_name="INOX National, Arcot Road",
+                primary_url=f"{bms_url}/{bms_date}",
+                links=links,
+            )
+            if bms_res["matched"]:
+                res["matched"] = True
+                res["source"] = "BookMyShow + District"
+        except Exception:
+            pass
+    return res
 
 
-def check_rakki_ambattur(keyword: str) -> dict:
+def check_rakki_ambattur(keyword: str, target_date: str) -> dict:
     district_url = "https://www.district.in/movies/rakki-rgb-laser-4k-ambattur-CD1042635"
+    dated_district = f"{district_url}?fromdate={target_date}"
     return check_district_cinema(
         keyword=keyword,
+        target_date=target_date,
         cinema_id="1042635",
-        url=district_url,
+        base_url=district_url,
         theatre_name="Rakki Cinemas, Ambattur",
-        primary_url=district_url,
+        primary_url=dated_district,
         links=(
-            f"• [District by Zomato]({district_url})\n"
+            f"• [District ({target_date})]({dated_district})\n"
             "• [Rakki Official](https://rakkicinemas.com/)"
         ),
     )
 
 
-def check_gk_porur(keyword: str) -> dict:
-    bms_url = "https://in.bookmyshow.com/cinemas/chennai/gk-cinemas-rgb-laser-srl-4d-porur/buytickets/GKCP/"
+def check_gk_porur(keyword: str, target_date: str) -> dict:
+    bms_date = target_date.replace("-", "")
+    bms_url = "https://in.bookmyshow.com/cinemas/chennai/gk-cinemas-rgb-laser-srl-4d-porur/buytickets/GKCP"
+    dated_bms = f"{bms_url}/{bms_date}"
     return check_bms_cinema(
         keyword=keyword,
+        target_date=target_date,
         venue_code="GKCP",
-        url=bms_url,
+        base_url=bms_url,
         theatre_name="GK Cinemas, Porur",
-        primary_url=bms_url,
+        primary_url=dated_bms,
         links=(
-            f"• [BookMyShow]({bms_url})\n"
+            f"• [BookMyShow ({target_date})]({dated_bms})\n"
             "• [GK Cinemas Official](https://www.gkcinemas.in/)"
         ),
     )
 
 
-def check_sb_poonamallee(keyword: str) -> dict:
-    bms_url = "https://in.bookmyshow.com/cinemas/chennai/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee/buytickets/SBTR/"
+def check_sb_poonamallee(keyword: str, target_date: str) -> dict:
+    bms_date = target_date.replace("-", "")
+    bms_url = "https://in.bookmyshow.com/cinemas/chennai/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee/buytickets/SBTR"
+    dated_bms = f"{bms_url}/{bms_date}"
     return check_bms_cinema(
         keyword=keyword,
+        target_date=target_date,
         venue_code="SBTR",
-        url=bms_url,
+        base_url=bms_url,
         theatre_name="SB Cinemas, Poonamallee",
-        primary_url=bms_url,
-        links=f"• [BookMyShow]({bms_url})",
+        primary_url=dated_bms,
+        links=f"• [BookMyShow ({target_date})]({dated_bms})",
     )
 
 
 CHECKERS = [
-    ("INOX National, Arcot Road", "District", check_inox_arcot),
+    ("INOX National, Arcot Road", "District + BMS", check_inox_arcot),
     ("Rakki Cinemas, Ambattur", "District", check_rakki_ambattur),
     ("GK Cinemas, Porur", "BookMyShow", check_gk_porur),
     ("SB Cinemas, Poonamallee", "BookMyShow", check_sb_poonamallee),
@@ -379,21 +420,29 @@ async def update_keyword(request: Request):
     body = await request.json()
     pin = str(body.get("pin") or "").strip()
     new_kw = str(body.get("keyword") or "").strip()
+    new_date = str(body.get("date") or "").strip()
 
     if not ADMIN_PIN or pin != ADMIN_PIN:
         raise HTTPException(status_code=401, detail="Invalid Admin PIN")
     if not new_kw:
         raise HTTPException(status_code=400, detail="Keyword cannot be empty")
+    if new_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", new_date):
+        raise HTTPException(status_code=400, detail="Date must be YYYY-MM-DD")
 
     old_kw = get_active_keyword().lower()
+    old_date = get_active_date()
+    target_date = new_date if new_date else old_date
+
     for cid in ["district_1020773", "district_1042635", "bms_gkcp", "bms_sbtr"]:
-        redis_del(f"alerted:{cid}:{old_kw}")
-        redis_del(f"alerted:{cid}:{new_kw.lower()}")
-    redis_del(f"last_scan:{old_kw}")
-    redis_del(f"last_scan:{new_kw.lower()}")
+        redis_del(f"alerted:{cid}:{old_kw}:{old_date}")
+        redis_del(f"alerted:{cid}:{new_kw.lower()}:{target_date}")
+    redis_del(f"last_scan:{old_kw}:{old_date}")
+    redis_del(f"last_scan:{new_kw.lower()}:{target_date}")
 
     redis_set("config:active_keyword", new_kw)
-    return {"ok": True, "keyword": new_kw}
+    if new_date:
+        redis_set("config:active_date", new_date)
+    return {"ok": True, "keyword": new_kw, "date": target_date}
 
 
 @app.post("/telegram-webhook")
@@ -405,6 +454,7 @@ async def telegram_webhook(request: Request):
     first_name = chat.get("first_name") or "Friend"
     text = (message.get("text") or "").strip().lower()
     active_kw = get_active_keyword()
+    active_dt = get_active_date()
 
     if not chat_id:
         return {"ok": True}
@@ -414,7 +464,7 @@ async def telegram_webhook(request: Request):
         send_telegram_to(
             chat_id,
             f"🎯 *Welcome {first_name}!* You're subscribed to *Spiave Ticket Radar*.\n\n"
-            f"Currently tracking: *{active_kw}*\n"
+            f"Currently tracking: *{active_kw}* (Show Date: *{active_dt}*)\n"
             "The second bookings open at *INOX Arcot Road*, *Rakki Ambattur*, *GK Cinemas Porur*, or *SB Cinemas Poonamallee*, you'll get an instant alert here.\n\n"
             "Send /stop anytime to mute alerts.",
         )
@@ -439,6 +489,7 @@ def setup_webhook():
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
     active_kw = get_active_keyword()
+    active_dt = get_active_date()
     tg_count = len(get_subscribers())
     web_count = len(get_web_push_subs())
     html = f"""<!DOCTYPE html>
@@ -691,11 +742,11 @@ def dashboard():
     <div class="header">
       <div class="title-area">
         <h1 id="movie-title">🎯 {active_kw}</h1>
-        <p>Chennai FDFS Radar • {tg_count} Telegram • {web_count} Web</p>
+        <p id="movie-sub">Date: {active_dt} • {tg_count} Telegram • {web_count} Web</p>
       </div>
       <div class="badge-group">
         <div class="badge"><div class="dot"></div> LIVE 24/7</div>
-        <button class="admin-btn" onclick="changeMovie()">🔒 Change Movie</button>
+        <button class="admin-btn" onclick="changeMovie()">🔒 Change Movie / Date</button>
       </div>
     </div>
 
@@ -709,28 +760,28 @@ def dashboard():
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>INOX National, Arcot Road</h3>
-          <span>District • Virugambakkam</span>
+          <span>District + BMS • {active_dt}</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>Rakki Cinemas, Ambattur</h3>
-          <span>District • RGB Laser 4K</span>
+          <span>District • {active_dt}</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>GK Cinemas, Porur</h3>
-          <span>BookMyShow • SRL 4D</span>
+          <span>BookMyShow • {active_dt}</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>SB Cinemas, Poonamallee</h3>
-          <span>BookMyShow • 4K Atmos</span>
+          <span>BookMyShow • {active_dt}</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
@@ -749,6 +800,7 @@ def dashboard():
 
   <script>
     const VAPID_PUBLIC_KEY = "{VAPID_PUBLIC_KEY}";
+    let currentDate = "{active_dt}";
     let seconds = 60;
 
     function urlBase64ToUint8Array(base64String) {{
@@ -800,24 +852,27 @@ def dashboard():
     }}
 
     async function changeMovie() {{
-      const newMovie = prompt("Enter new movie keyword to track (e.g. DOOMSDAY, RAMAYANA):");
+      const newMovie = prompt("Enter movie keyword to track (e.g. DOOMSDAY, RAMAYANA):");
       if (!newMovie || !newMovie.trim()) return;
+      const newDate = prompt("Enter target release date (YYYY-MM-DD):", currentDate);
+      if (!newDate || !newDate.trim()) return;
       const pin = prompt("Enter Admin PIN:");
       if (!pin) return;
 
       const res = await fetch("/admin/keyword", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ keyword: newMovie.trim(), pin: pin.trim() }})
+        body: JSON.stringify({{ keyword: newMovie.trim(), date: newDate.trim(), pin: pin.trim() }})
       }});
       if (res.status === 401) {{
         alert("❌ Wrong Admin PIN!");
         return;
       }}
       if (!res.ok) {{
-        alert("Failed to update movie.");
+        alert("Failed to update movie or date (use YYYY-MM-DD).");
         return;
       }}
+      currentDate = newDate.trim();
       document.getElementById("movie-title").textContent = "🎯 " + newMovie.trim();
       await triggerScan(true);
     }}
@@ -828,20 +883,23 @@ def dashboard():
       if (data.keyword) {{
         document.getElementById("movie-title").textContent = "🎯 " + data.keyword;
       }}
+      if (data.date) {{
+        currentDate = data.date;
+      }}
 
       container.innerHTML = data.results.map(item => {{
         const open = item.matched === true;
         const hasErr = Boolean(item.error);
         const src = item.source ? `${{item.source}} • ` : "";
         let statusHtml = `<span class="status-pill status-waiting">NOT OPEN</span>`;
-        let subText = src + "Monitoring active shows";
+        let subText = `${{src}}${{currentDate}}`;
 
         if (hasErr) {{
           statusHtml = `<span class="status-pill status-err">⚠️ BLOCKED</span>`;
           subText = src + item.error;
         }} else if (open) {{
           statusHtml = `<a href="${{item.primary_url || '#'}}" target="_blank" class="status-pill status-open">🚨 BOOK NOW</a>`;
-          subText = "Bookings live now!";
+          subText = `Live for ${{currentDate}}!`;
         }}
 
         return `
@@ -910,7 +968,8 @@ def dashboard():
 @app.get("/status")
 def cached_status():
     kw = get_active_keyword()
-    raw = redis_get(f"last_scan:{kw.lower()}")
+    dt = get_active_date()
+    raw = redis_get(f"last_scan:{kw.lower()}:{dt}")
     if raw:
         return json.loads(raw)
     return run_checks()
@@ -919,14 +978,16 @@ def cached_status():
 @app.get("/test-notifications")
 def test_notifications():
     kw = get_active_keyword()
-    tg_resp = broadcast_telegram(f"✅ *Test Alert:* Spiave Ticket Radar ({kw}) is live on Telegram & Web!")
+    dt = get_active_date()
+    tg_resp = broadcast_telegram(f"✅ *Test Alert:* Spiave Ticket Radar ({kw} • {dt}) is live on Telegram & Web!")
     web_resp = broadcast_web_push(
         title=f"🎯 Spiave Radar ({kw})",
-        body="Test alert! Website push notifications are active.",
+        body=f"Tracking {dt}! Website push notifications are active.",
         url="https://spiave.in",
     )
     return {
         "keyword": kw,
+        "date": dt,
         "telegram_subscribers": len(get_subscribers()),
         "web_subscribers": len(get_web_push_subs()),
         "telegram_responses": tg_resp,
@@ -937,31 +998,33 @@ def test_notifications():
 @app.get("/reset")
 def reset_state():
     kw = get_active_keyword().lower()
+    dt = get_active_date()
     for cid in ["district_1020773", "district_1042635", "bms_gkcp", "bms_sbtr"]:
-        redis_del(f"alerted:{cid}:{kw}")
-    redis_del(f"last_scan:{kw}")
-    return {"status": "cleared", "keyword": get_active_keyword()}
+        redis_del(f"alerted:{cid}:{kw}:{dt}")
+    redis_del(f"last_scan:{kw}:{dt}")
+    return {"status": "cleared", "keyword": get_active_keyword(), "date": dt}
 
 
 @app.get("/check")
 def run_checks():
     kw = get_active_keyword()
+    dt = get_active_date()
     results = []
     for theatre_name, source_name, checker in CHECKERS:
         try:
-            data = checker(kw)
-            state_key = f"alerted:{data['id']}:{kw.lower()}"
+            data = checker(kw, dt)
+            state_key = f"alerted:{data['id']}:{kw.lower()}:{dt}"
 
             if data["matched"] and not already_alerted(state_key):
                 msg = (
-                    f"🚨 *BOOKINGS OPEN!* 🚨\n\n"
+                    f"🚨 *BOOKINGS OPEN ({dt})!* 🚨\n\n"
                     f"🎬 *Movie:* {kw}\n"
                     f"📍 *Theatre:* {data['theatre']}\n\n"
                     f"🎟️ *Book Instantly:*\n{data['links']}"
                 )
                 tg_resps = broadcast_telegram(msg)
                 web_resps = broadcast_web_push(
-                    title=f"🚨 {kw} OPEN at {data['theatre']}!",
+                    title=f"🚨 {kw} OPEN ({dt}) at {data['theatre']}!",
                     body="Tap now to book tickets immediately.",
                     url=data["primary_url"],
                 )
@@ -1006,8 +1069,9 @@ def run_checks():
 
     payload = {
         "keyword": kw,
+        "date": dt,
         "checked_at": datetime.now(IST).strftime("%I:%M:%S %p IST"),
         "results": results,
     }
-    redis_set(f"last_scan:{kw.lower()}", json.dumps(payload))
+    redis_set(f"last_scan:{kw.lower()}:{dt}", json.dumps(payload))
     return payload
