@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -12,7 +13,7 @@ app = FastAPI()
 
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 CHAT_ID = (os.getenv("CHAT_ID") or "").strip()
-UPSTASH_URL = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip()
+UPSTASH_URL = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip().rstrip("/")
 UPSTASH_TOKEN = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
 DEFAULT_KEYWORD = (os.getenv("TARGET_KEYWORD") or "DOOMSDAY").strip()
 DEFAULT_DATE = (os.getenv("TARGET_DATE") or "2026-12-17").strip()
@@ -24,126 +25,92 @@ VAPID_CLAIMS = {"sub": "mailto:admin@spiave.in"}
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def redis_get(key: str):
+def redis_cmd(command: list):
     if not UPSTASH_URL or not UPSTASH_TOKEN:
         return None
-    res = requests.get(
-        f"{UPSTASH_URL}/get/{key}",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        timeout=10,
-    ).json()
-    return res.get("result")
+    res = requests.post(
+        UPSTASH_URL,
+        headers={
+            "Authorization": f"Bearer {UPSTASH_TOKEN}",
+            "Content-Type": "application/json",
+        },
+        json=command,
+        timeout=8,
+    )
+    res.raise_for_status()
+    return res.json().get("result")
+
+
+def redis_get(key: str):
+    return redis_cmd(["GET", key])
 
 
 def redis_set(key: str, value: str):
-    if not UPSTASH_URL or not UPSTASH_TOKEN:
-        return
-    requests.post(
-        f"{UPSTASH_URL}/set/{key}",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        data=value.encode("utf-8"),
-        timeout=10,
-    )
+    return redis_cmd(["SET", key, value])
 
 
 def redis_del(key: str):
-    if not UPSTASH_URL or not UPSTASH_TOKEN:
-        return
-    requests.get(
-        f"{UPSTASH_URL}/del/{key}",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        timeout=10,
-    )
+    return redis_cmd(["DEL", key])
 
 
 def get_active_keyword() -> str:
     saved = redis_get("config:active_keyword")
-    if saved and saved.strip():
-        return saved.strip()
+    if saved and str(saved).strip():
+        return str(saved).strip()
     return DEFAULT_KEYWORD
 
 
 def get_active_date() -> str:
     saved = redis_get("config:active_date")
-    if saved and saved.strip():
-        return saved.strip()
+    if saved and str(saved).strip():
+        return str(saved).strip()
     return DEFAULT_DATE
 
 
 def add_subscriber(chat_id: str):
-    if not UPSTASH_URL or not UPSTASH_TOKEN or not chat_id:
-        return
-    requests.get(
-        f"{UPSTASH_URL}/sadd/subscribers/{chat_id}",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        timeout=10,
-    )
+    if chat_id:
+        redis_cmd(["SADD", "subscribers", str(chat_id)])
 
 
 def remove_subscriber(chat_id: str):
-    if not UPSTASH_URL or not UPSTASH_TOKEN or not chat_id:
-        return
-    requests.get(
-        f"{UPSTASH_URL}/srem/subscribers/{chat_id}",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        timeout=10,
-    )
+    if chat_id:
+        redis_cmd(["SREM", "subscribers", str(chat_id)])
 
 
 def get_subscribers() -> list[str]:
     subs = set()
     if CHAT_ID:
         subs.add(CHAT_ID)
-    if UPSTASH_URL and UPSTASH_TOKEN:
-        res = requests.get(
-            f"{UPSTASH_URL}/smembers/subscribers",
-            headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-            timeout=10,
-        ).json()
-        for cid in res.get("result") or []:
-            subs.add(str(cid))
+    members = redis_cmd(["SMEMBERS", "subscribers"]) or []
+    for cid in members:
+        subs.add(str(cid))
     return list(subs)
 
 
 def add_web_push_sub(sub_json: str):
-    if not UPSTASH_URL or not UPSTASH_TOKEN or not sub_json:
-        return
-    requests.post(
-        f"{UPSTASH_URL}/sadd/web_push_subs",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        data=sub_json.encode("utf-8"),
-        timeout=10,
-    )
+    if sub_json:
+        redis_cmd(["SADD", "web_push_subs", sub_json])
 
 
 def remove_web_push_sub(sub_json: str):
-    if not UPSTASH_URL or not UPSTASH_TOKEN or not sub_json:
-        return
-    requests.post(
-        f"{UPSTASH_URL}/srem/web_push_subs",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        data=sub_json.encode("utf-8"),
-        timeout=10,
-    )
+    if sub_json:
+        redis_cmd(["SREM", "web_push_subs", sub_json])
 
 
 def get_web_push_subs() -> list[str]:
-    if not UPSTASH_URL or not UPSTASH_TOKEN:
-        return []
-    res = requests.get(
-        f"{UPSTASH_URL}/smembers/web_push_subs",
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        timeout=10,
-    ).json()
-    return res.get("result") or []
+    return redis_cmd(["SMEMBERS", "web_push_subs"]) or []
 
 
-def already_alerted(key: str) -> bool:
-    return redis_get(key) == "1"
+def get_alerted_count(key: str) -> int:
+    val = redis_get(key)
+    try:
+        return int(val) if val is not None else 0
+    except ValueError:
+        return 1 if val else 0
 
 
-def mark_alerted(key: str):
-    redis_set(key, "1")
+def set_alerted_count(key: str, count: int):
+    redis_set(key, str(count))
 
 
 def send_telegram_to(chat_id: str, message: str) -> dict:
@@ -156,7 +123,7 @@ def send_telegram_to(chat_id: str, message: str) -> dict:
             "parse_mode": "Markdown",
             "disable_web_page_preview": True,
         },
-        timeout=10,
+        timeout=8,
     )
     return res.json()
 
@@ -184,6 +151,7 @@ def broadcast_web_push(title: str, body: str, url: str) -> list[dict]:
                 data=payload,
                 vapid_private_key=VAPID_PRIVATE_KEY,
                 vapid_claims=VAPID_CLAIMS,
+                timeout=8,
             )
             results.append({"endpoint": sub_info.get("endpoint", "")[:40], "ok": True})
         except WebPushException as ex:
@@ -195,13 +163,44 @@ def broadcast_web_push(title: str, body: str, url: str) -> list[dict]:
     return results
 
 
+def count_district_shows(cinema_sessions: dict, keyword: str) -> int:
+    blob = json.dumps(cinema_sessions)
+    if keyword.lower() not in blob.lower():
+        return 0
+
+    show_ids = set()
+
+    def walk(node, inside_match=False):
+        if isinstance(node, dict):
+            title_fields = " ".join(
+                str(node.get(k, ""))
+                for k in ("movieName", "name", "title", "filmName", "slug", "mName")
+            ).lower()
+            now_match = inside_match or (keyword.lower() in title_fields)
+            if now_match:
+                for sid_key in ("sid", "sessionId", "showId", "id"):
+                    if sid_key in node and any(t in node for t in ("showTime", "dt", "time", "startTime", "audi")):
+                        show_ids.add(str(node[sid_key]))
+            for v in node.values():
+                walk(v, now_match)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, inside_match)
+
+    walk(cinema_sessions)
+    return max(1, len(show_ids))
+
+
 def check_district_cinema(keyword: str, target_date: str, cinema_id: str, base_url: str, theatre_name: str, links: str, primary_url: str) -> dict:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
     dated_url = f"{base_url}?fromdate={target_date}"
-    html = requests.get(dated_url, headers=headers, timeout=15).text
-    match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html)
+    resp = requests.get(dated_url, headers=headers, timeout=10)
+    if resp.status_code != 200:
+        raise ValueError(f"District HTTP {resp.status_code}")
+
+    match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', resp.text)
     if not match:
         raise ValueError("Could not find __NEXT_DATA__ in page")
 
@@ -215,14 +214,14 @@ def check_district_cinema(keyword: str, target_date: str, cinema_id: str, base_u
         .get(cinema_id, {})
     )
 
-    session_blob = json.dumps(cinema_sessions)
-    matched = keyword.lower() in session_blob.lower()
+    show_count = count_district_shows(cinema_sessions, keyword)
 
     return {
         "id": f"district_{cinema_id}",
         "theatre": theatre_name,
         "source": "District",
-        "matched": matched,
+        "matched": show_count > 0,
+        "show_count": show_count,
         "links": links,
         "primary_url": primary_url,
     }
@@ -239,37 +238,49 @@ def check_bms_cinema(keyword: str, target_date: str, venue_code: str, base_url: 
     html = ""
     last_status = 0
 
-    for profile in ["chrome124", "chrome131", "safari17_0"]:
+    for profile in ["chrome124", "chrome131"]:
         with curl_requests.Session(impersonate=profile) as s:
-            s.get("https://in.bookmyshow.com/explore/home/chennai", headers=headers, timeout=15)
+            s.get("https://in.bookmyshow.com/explore/home/chennai", headers=headers, timeout=8)
             resp = s.get(
                 dated_url,
                 headers={**headers, "Referer": "https://in.bookmyshow.com/explore/home/chennai"},
-                timeout=20,
+                timeout=10,
             )
             last_status = resp.status_code
-            if resp.status_code == 200 and "Just a moment" not in resp.text and "cf-browser-verification" not in resp.text:
+            blocked = (
+                resp.status_code != 200
+                or "Just a moment" in resp.text
+                or "cf-browser-verification" in resp.text
+                or "Attention Required! | Cloudflare" in resp.text
+            )
+            if not blocked:
                 html = resp.text
                 break
 
     if not html:
         raise ValueError(f"BMS HTTP {last_status}")
 
-    active_titles = re.findall(r'"EventTitle"\s*:\s*"([^"]+)"', html)
-    active_names = re.findall(r'"EventName"\s*:\s*"([^"]+)"', html)
-    chennai_links = re.findall(r'href="/movies/chennai/([^"/]+)/ET\d+"', html)
+    event_blocks = re.split(r'(?="EventTitle"\s*:)', html)
+    matched_showtimes = set()
 
-    all_active = list(dict.fromkeys(active_titles + active_names + chennai_links))
-    if not all_active:
-        raise ValueError(f"No shows parsed (len={len(html)})")
+    for block in event_blocks:
+        if not block.startswith('"EventTitle"'):
+            continue
+        title_match = re.match(r'"EventTitle"\s*:\s*"([^"]+)"', block)
+        event_names = re.findall(r'"EventName"\s*:\s*"([^"]+)"', block)
+        titles = ([title_match.group(1)] if title_match else []) + event_names
+        if any(keyword.lower() in t.lower() for t in titles):
+            for st in re.findall(rf'"ShowDateTime"\s*:\s*"({bms_date}\d{{4}})"', block):
+                matched_showtimes.add(st)
 
-    matched = any(keyword.lower() in title.lower() for title in all_active)
+    show_count = len(matched_showtimes)
 
     return {
         "id": f"bms_{venue_code.lower()}",
         "theatre": theatre_name,
         "source": "BookMyShow",
-        "matched": matched,
+        "matched": show_count > 0,
+        "show_count": show_count,
         "links": links,
         "primary_url": primary_url,
     }
@@ -279,7 +290,7 @@ def check_inox_arcot(keyword: str, target_date: str) -> dict:
     bms_date = target_date.replace("-", "")
     district_url = "https://www.district.in/movies/inox-national-virugambakkam-chennai-CD1020773"
     bms_url = "https://in.bookmyshow.com/cinemas/chennai/inox-national-arcot-road/buytickets/FMCN"
-    pvr_url = "https://www.pvrinox.com/moviesessions/chennai/avengers-doomsday/35312"
+    pvr_url = "https://www.pvrcinemas.com/cinemasessions/Chennai/INOX-National,Virugambakkam-Chennai/28"
     links = (
         f"• [PVR INOX Official]({pvr_url})\n"
         f"• [BookMyShow ({target_date})]({bms_url}/{bms_date})\n"
@@ -291,25 +302,26 @@ def check_inox_arcot(keyword: str, target_date: str) -> dict:
         cinema_id="1020773",
         base_url=district_url,
         theatre_name="INOX National, Arcot Road",
-        primary_url=f"{bms_url}/{bms_date}",
+        primary_url=f"{district_url}?fromdate={target_date}",
         links=links,
     )
-    if not res["matched"]:
-        try:
-            bms_res = check_bms_cinema(
-                keyword=keyword,
-                target_date=target_date,
-                venue_code="FMCN",
-                base_url=bms_url,
-                theatre_name="INOX National, Arcot Road",
-                primary_url=f"{bms_url}/{bms_date}",
-                links=links,
-            )
-            if bms_res["matched"]:
-                res["matched"] = True
-                res["source"] = "BookMyShow + District"
-        except Exception:
-            pass
+    try:
+        bms_res = check_bms_cinema(
+            keyword=keyword,
+            target_date=target_date,
+            venue_code="FMCN",
+            base_url=bms_url,
+            theatre_name="INOX National, Arcot Road",
+            primary_url=f"{bms_url}/{bms_date}",
+            links=links,
+        )
+        if bms_res["show_count"] > res["show_count"]:
+            res["matched"] = True
+            res["show_count"] = bms_res["show_count"]
+            res["source"] = "BookMyShow + District"
+            res["primary_url"] = f"{bms_url}/{bms_date}"
+    except Exception:
+        pass
     return res
 
 
@@ -800,6 +812,8 @@ def dashboard():
 
   <script>
     const VAPID_PUBLIC_KEY = "{VAPID_PUBLIC_KEY}";
+    const TG_COUNT = {tg_count};
+    const WEB_COUNT = {web_count};
     let currentDate = "{active_dt}";
     let seconds = 60;
 
@@ -874,6 +888,7 @@ def dashboard():
       }}
       currentDate = newDate.trim();
       document.getElementById("movie-title").textContent = "🎯 " + newMovie.trim();
+      document.getElementById("movie-sub").textContent = `Date: ${{currentDate}} • ${{TG_COUNT}} Telegram • ${{WEB_COUNT}} Web`;
       await triggerScan(true);
     }}
 
@@ -885,6 +900,7 @@ def dashboard():
       }}
       if (data.date) {{
         currentDate = data.date;
+        document.getElementById("movie-sub").textContent = `Date: ${{currentDate}} • ${{TG_COUNT}} Telegram • ${{WEB_COUNT}} Web`;
       }}
 
       container.innerHTML = data.results.map(item => {{
@@ -898,8 +914,9 @@ def dashboard():
           statusHtml = `<span class="status-pill status-err">⚠️ BLOCKED</span>`;
           subText = src + item.error;
         }} else if (open) {{
+          const countTag = item.show_count ? ` (${{item.show_count}} show${{item.show_count > 1 ? 's' : ''}})` : "";
           statusHtml = `<a href="${{item.primary_url || '#'}}" target="_blank" class="status-pill status-open">🚨 BOOK NOW</a>`;
-          subText = `Live for ${{currentDate}}!`;
+          subText = `Live for ${{currentDate}}${{countTag}}`;
         }}
 
         return `
@@ -1005,67 +1022,81 @@ def reset_state():
     return {"status": "cleared", "keyword": get_active_keyword(), "date": dt}
 
 
+def evaluate_checker(item, kw: str, dt: str) -> dict:
+    theatre_name, source_name, checker = item
+    try:
+        data = checker(kw, dt)
+        state_key = f"alerted:{data['id']}:{kw.lower()}:{dt}"
+        prev_count = get_alerted_count(state_key)
+        curr_count = data.get("show_count", 1 if data["matched"] else 0)
+
+        if data["matched"] and curr_count > prev_count:
+            heading = (
+                f"🚨 *BOOKINGS OPEN ({dt})!* 🚨"
+                if prev_count == 0
+                else f"🔥 *NEW SHOWS ADDED ({dt})!* 🔥 ({prev_count} → {curr_count} shows)"
+            )
+            msg = (
+                f"{heading}\n\n"
+                f"🎬 *Movie:* {kw}\n"
+                f"📍 *Theatre:* {data['theatre']}\n"
+                f"🎟️ *Active Shows:* {curr_count}\n\n"
+                f"*Book Instantly:*\n{data['links']}"
+            )
+            tg_resps = broadcast_telegram(msg)
+            web_resps = broadcast_web_push(
+                title=f"🚨 {kw} ({curr_count} shows) at {data['theatre']}!",
+                body=f"Date: {dt} • Tap now to book tickets immediately.",
+                url=data["primary_url"],
+            )
+            any_ok = (
+                any(r.get("response", {}).get("ok") for r in tg_resps)
+                or any(r.get("ok") for r in web_resps)
+            )
+            if any_ok:
+                set_alerted_count(state_key, curr_count)
+                return {
+                    "theatre": data["theatre"],
+                    "source": data.get("source", source_name),
+                    "status": "ALERT_SENT",
+                    "matched": True,
+                    "show_count": curr_count,
+                    "telegram_notified": len(tg_resps),
+                    "web_notified": len(web_resps),
+                    "primary_url": data["primary_url"],
+                }
+            return {
+                "theatre": data["theatre"],
+                "source": data.get("source", source_name),
+                "status": "NOTIFICATION_FAILED",
+                "matched": True,
+                "show_count": curr_count,
+                "telegram_detail": tg_resps,
+                "web_detail": web_resps,
+            }
+
+        return {
+            "theatre": data["theatre"],
+            "source": data.get("source", source_name),
+            "status": "CHECKED",
+            "matched": data["matched"],
+            "show_count": curr_count,
+            "primary_url": data["primary_url"],
+        }
+    except Exception as e:
+        return {
+            "theatre": theatre_name,
+            "source": source_name,
+            "error": str(e),
+        }
+
+
 @app.get("/check")
 def run_checks():
     kw = get_active_keyword()
     dt = get_active_date()
-    results = []
-    for theatre_name, source_name, checker in CHECKERS:
-        try:
-            data = checker(kw, dt)
-            state_key = f"alerted:{data['id']}:{kw.lower()}:{dt}"
-
-            if data["matched"] and not already_alerted(state_key):
-                msg = (
-                    f"🚨 *BOOKINGS OPEN ({dt})!* 🚨\n\n"
-                    f"🎬 *Movie:* {kw}\n"
-                    f"📍 *Theatre:* {data['theatre']}\n\n"
-                    f"🎟️ *Book Instantly:*\n{data['links']}"
-                )
-                tg_resps = broadcast_telegram(msg)
-                web_resps = broadcast_web_push(
-                    title=f"🚨 {kw} OPEN ({dt}) at {data['theatre']}!",
-                    body="Tap now to book tickets immediately.",
-                    url=data["primary_url"],
-                )
-                any_ok = (
-                    any(r.get("response", {}).get("ok") for r in tg_resps)
-                    or any(r.get("ok") for r in web_resps)
-                )
-                if any_ok:
-                    mark_alerted(state_key)
-                    results.append({
-                        "theatre": data["theatre"],
-                        "source": source_name,
-                        "status": "ALERT_SENT",
-                        "matched": True,
-                        "telegram_notified": len(tg_resps),
-                        "web_notified": len(web_resps),
-                        "primary_url": data["primary_url"],
-                    })
-                else:
-                    results.append({
-                        "theatre": data["theatre"],
-                        "source": source_name,
-                        "status": "NOTIFICATION_FAILED",
-                        "matched": True,
-                        "telegram_detail": tg_resps,
-                        "web_detail": web_resps,
-                    })
-            else:
-                results.append({
-                    "theatre": data["theatre"],
-                    "source": source_name,
-                    "status": "CHECKED",
-                    "matched": data["matched"],
-                    "primary_url": data["primary_url"],
-                })
-        except Exception as e:
-            results.append({
-                "theatre": theatre_name,
-                "source": source_name,
-                "error": str(e),
-            })
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(lambda item: evaluate_checker(item, kw, dt), CHECKERS))
 
     payload = {
         "keyword": kw,
