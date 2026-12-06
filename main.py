@@ -23,6 +23,7 @@ VAPID_PUBLIC_KEY = (os.getenv("VAPID_PUBLIC_KEY") or "").strip()
 VAPID_PRIVATE_KEY = (os.getenv("VAPID_PRIVATE_KEY") or "").strip()
 VAPID_CLAIMS = {"sub": "mailto:admin@spiave.in"}
 IST = timezone(timedelta(hours=5, minutes=30))
+THEATRE_IDS = ["district_1020773", "district_1042635", "seats_gkcp", "seats_sbtr"]
 
 
 def redis_cmd(command: list):
@@ -163,58 +164,52 @@ def broadcast_web_push(title: str, body: str, url: str) -> list[dict]:
     return results
 
 
-def count_district_shows(cinema_sessions: dict, keyword: str) -> int:
-    blob = json.dumps(cinema_sessions)
-    if keyword.lower() not in blob.lower():
-        return 0
-
-    show_ids = set()
-
-    def walk(node, inside_match=False):
-        if isinstance(node, dict):
-            title_fields = " ".join(
-                str(node.get(k, ""))
-                for k in ("movieName", "name", "title", "filmName", "slug", "mName")
-            ).lower()
-            now_match = inside_match or (keyword.lower() in title_fields)
-            if now_match:
-                for sid_key in ("sid", "sessionId", "showId", "id"):
-                    if sid_key in node and any(t in node for t in ("showTime", "dt", "time", "startTime", "audi")):
-                        show_ids.add(str(node[sid_key]))
-            for v in node.values():
-                walk(v, now_match)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item, inside_match)
-
-    walk(cinema_sessions)
-    return max(1, len(show_ids))
+def fetch_html_smart(url: str) -> str:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-IN,en;q=0.9",
+    }
+    resp = requests.get(url, headers=headers, timeout=10)
+    if resp.status_code == 200 and "Just a moment" not in resp.text:
+        return resp.text
+    cresp = curl_requests.get(url, headers=headers, impersonate="chrome131", timeout=12)
+    if cresp.status_code != 200:
+        raise ValueError(f"HTTP {cresp.status_code}")
+    return cresp.text
 
 
 def check_district_cinema(keyword: str, target_date: str, cinema_id: str, base_url: str, theatre_name: str, links: str, primary_url: str) -> dict:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    }
     dated_url = f"{base_url}?fromdate={target_date}"
-    resp = requests.get(dated_url, headers=headers, timeout=10)
-    if resp.status_code != 200:
-        raise ValueError(f"District HTTP {resp.status_code}")
-
-    match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', resp.text)
+    html = fetch_html_smart(dated_url)
+    match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html)
     if not match:
         raise ValueError("Could not find __NEXT_DATA__ in page")
 
     data = json.loads(match.group(1))
-    cinema_sessions = (
+    server_state = (
         data.get("props", {})
         .get("pageProps", {})
-        .get("initialState", {})
-        .get("movies", {})
-        .get("cinemaSessions", {})
-        .get(cinema_id, {})
+        .get("data", {})
+        .get("serverState", {})
     )
+    day_state = server_state.get(f"{cinema_id}{target_date}") or {}
+    movies = day_state.get("meta", {}).get("movies") or []
+    sessions = day_state.get("pageData", {}).get("sessions") or []
 
-    show_count = count_district_shows(cinema_sessions, keyword)
+    matched_mids = set()
+    for mv in movies:
+        label_blob = f"{mv.get('name', '')} {mv.get('label', '')}".lower()
+        if keyword.lower() in label_blob and mv.get("id"):
+            matched_mids.add(str(mv["id"]))
+
+    matching_sessions = [
+        s for s in sessions
+        if str(s.get("mid", "")) in matched_mids
+        or str(s.get("fid", "")) in matched_mids
+        or str(s.get("mcd", "")) in matched_mids
+    ]
+    show_count = len(matching_sessions) if matching_sessions else (1 if matched_mids else 0)
 
     return {
         "id": f"district_{cinema_id}",
@@ -227,59 +222,68 @@ def check_district_cinema(keyword: str, target_date: str, cinema_id: str, base_u
     }
 
 
-def check_bms_cinema(keyword: str, target_date: str, venue_code: str, base_url: str, theatre_name: str, links: str, primary_url: str) -> dict:
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-IN,en;q=0.9",
-        "Upgrade-Insecure-Requests": "1",
-    }
-    bms_date = target_date.replace("-", "")
-    dated_url = f"{base_url.rstrip('/')}/{bms_date}"
-    html = ""
-    last_status = 0
+def check_seats_movie_cinema(keyword: str, target_date: str, venue_code: str, seats_url: str, theatre_name: str, links: str, primary_url: str) -> dict:
+    dated_url = f"{seats_url}?date={target_date}"
+    html = fetch_html_smart(dated_url)
+    dt_obj = datetime.strptime(target_date, "%Y-%m-%d")
+    date_label = f"{dt_obj.day} {dt_obj.strftime('%b')}".lower()
 
-    for profile in ["chrome124", "chrome131"]:
-        with curl_requests.Session(impersonate=profile) as s:
-            s.get("https://in.bookmyshow.com/explore/home/chennai", headers=headers, timeout=8)
-            resp = s.get(
-                dated_url,
-                headers={**headers, "Referer": "https://in.bookmyshow.com/explore/home/chennai"},
-                timeout=10,
-            )
-            last_status = resp.status_code
-            blocked = (
-                resp.status_code != 200
-                or "Just a moment" in resp.text
-                or "cf-browser-verification" in resp.text
-                or "Attention Required! | Cloudflare" in resp.text
-            )
-            if not blocked:
-                html = resp.text
-                break
-
-    if not html:
-        raise ValueError(f"BMS HTTP {last_status}")
-
-    event_blocks = re.split(r'(?="EventTitle"\s*:)', html)
-    matched_showtimes = set()
-
-    for block in event_blocks:
-        if not block.startswith('"EventTitle"'):
+    faq_answer = ""
+    ld_blocks = re.findall(
+        r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        html,
+        re.DOTALL | re.IGNORECASE,
+    )
+    for raw_block in ld_blocks:
+        try:
+            obj = json.loads(raw_block)
+        except Exception:
             continue
-        title_match = re.match(r'"EventTitle"\s*:\s*"([^"]+)"', block)
-        event_names = re.findall(r'"EventName"\s*:\s*"([^"]+)"', block)
-        titles = ([title_match.group(1)] if title_match else []) + event_names
-        if any(keyword.lower() in t.lower() for t in titles):
-            for st in re.findall(rf'"ShowDateTime"\s*:\s*"({bms_date}\d{{4}})"', block):
-                matched_showtimes.add(st)
+        items = obj if isinstance(obj, list) else [obj]
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            for q in entry.get("mainEntity") or []:
+                if not isinstance(q, dict):
+                    continue
+                q_name = str(q.get("name") or "").lower()
+                if "what movies are playing" in q_name and date_label in q_name:
+                    faq_answer = str((q.get("acceptedAnswer") or {}).get("text") or "")
+                    break
+            if faq_answer:
+                break
+        if faq_answer:
+            break
 
-    show_count = len(matched_showtimes)
+    meta_desc = ""
+    meta_match = re.search(
+        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+        html,
+        re.IGNORECASE,
+    )
+    if meta_match and date_label in meta_match.group(1).lower():
+        meta_desc = meta_match.group(1)
+
+    active_text = faq_answer or meta_desc
+    matched = bool(active_text) and (keyword.lower() in active_text.lower())
+    show_count = 0
+
+    if matched:
+        count_match = re.search(r'(\d+)\s+shows?', active_text, re.IGNORECASE)
+        single_movie = "1 movie" in active_text.lower()
+        if not single_movie and ":" in active_text:
+            movie_part = active_text.split(":", 1)[1].split(".")[0]
+            single_movie = ("," not in movie_part) and (" and " not in movie_part.lower())
+        if count_match and single_movie:
+            show_count = int(count_match.group(1))
+        else:
+            show_count = 1
 
     return {
-        "id": f"bms_{venue_code.lower()}",
+        "id": f"seats_{venue_code.lower()}",
         "theatre": theatre_name,
-        "source": "BookMyShow",
-        "matched": show_count > 0,
+        "source": "Seats.movie",
+        "matched": matched,
         "show_count": show_count,
         "links": links,
         "primary_url": primary_url,
@@ -289,12 +293,12 @@ def check_bms_cinema(keyword: str, target_date: str, venue_code: str, base_url: 
 def check_inox_arcot(keyword: str, target_date: str) -> dict:
     bms_date = target_date.replace("-", "")
     district_url = "https://www.district.in/movies/inox-national-virugambakkam-chennai-CD1020773"
-    bms_url = "https://in.bookmyshow.com/cinemas/chennai/inox-national-arcot-road/buytickets/FMCN"
+    bms_url = f"https://in.bookmyshow.com/cinemas/chennai/inox-national-arcot-road/buytickets/FMCN/{bms_date}"
     pvr_url = "https://www.pvrcinemas.com/cinemasessions/Chennai/INOX-National,Virugambakkam-Chennai/28"
     links = (
-        f"• [PVR INOX Official]({pvr_url})\n"
-        f"• [BookMyShow ({target_date})]({bms_url}/{bms_date})\n"
-        f"• [District ({target_date})]({district_url}?fromdate={target_date})"
+        f"• [District ({target_date})]({district_url}?fromdate={target_date})\n"
+        f"• [BookMyShow ({target_date})]({bms_url})\n"
+        f"• [PVR INOX Official]({pvr_url})"
     )
     res = check_district_cinema(
         keyword=keyword,
@@ -305,23 +309,24 @@ def check_inox_arcot(keyword: str, target_date: str) -> dict:
         primary_url=f"{district_url}?fromdate={target_date}",
         links=links,
     )
-    try:
-        bms_res = check_bms_cinema(
-            keyword=keyword,
-            target_date=target_date,
-            venue_code="FMCN",
-            base_url=bms_url,
-            theatre_name="INOX National, Arcot Road",
-            primary_url=f"{bms_url}/{bms_date}",
-            links=links,
-        )
-        if bms_res["show_count"] > res["show_count"]:
-            res["matched"] = True
-            res["show_count"] = bms_res["show_count"]
-            res["source"] = "BookMyShow + District"
-            res["primary_url"] = f"{bms_url}/{bms_date}"
-    except Exception:
-        pass
+    if res["show_count"] == 0:
+        try:
+            sm_res = check_seats_movie_cinema(
+                keyword=keyword,
+                target_date=target_date,
+                venue_code="FMCN",
+                seats_url="https://seats.movie/chennai/cinemas/inox-national-arcot-road-fmcn",
+                theatre_name="INOX National, Arcot Road",
+                primary_url=bms_url,
+                links=links,
+            )
+            if sm_res["show_count"] > res["show_count"]:
+                res["matched"] = True
+                res["show_count"] = sm_res["show_count"]
+                res["source"] = "Seats.movie"
+                res["primary_url"] = bms_url
+        except Exception:
+            pass
     return res
 
 
@@ -344,17 +349,16 @@ def check_rakki_ambattur(keyword: str, target_date: str) -> dict:
 
 def check_gk_porur(keyword: str, target_date: str) -> dict:
     bms_date = target_date.replace("-", "")
-    bms_url = "https://in.bookmyshow.com/cinemas/chennai/gk-cinemas-rgb-laser-srl-4d-porur/buytickets/GKCP"
-    dated_bms = f"{bms_url}/{bms_date}"
-    return check_bms_cinema(
+    bms_url = f"https://in.bookmyshow.com/cinemas/chennai/gk-cinemas-rgb-laser-srl-4d-porur/buytickets/GKCP/{bms_date}"
+    return check_seats_movie_cinema(
         keyword=keyword,
         target_date=target_date,
         venue_code="GKCP",
-        base_url=bms_url,
+        seats_url="https://seats.movie/chennai/cinemas/gk-cinemas-rgb-laser-srl-4d-porur-gkcp",
         theatre_name="GK Cinemas, Porur",
-        primary_url=dated_bms,
+        primary_url=bms_url,
         links=(
-            f"• [BookMyShow ({target_date})]({dated_bms})\n"
+            f"• [BookMyShow ({target_date})]({bms_url})\n"
             "• [GK Cinemas Official](https://www.gkcinemas.in/)"
         ),
     )
@@ -362,24 +366,23 @@ def check_gk_porur(keyword: str, target_date: str) -> dict:
 
 def check_sb_poonamallee(keyword: str, target_date: str) -> dict:
     bms_date = target_date.replace("-", "")
-    bms_url = "https://in.bookmyshow.com/cinemas/chennai/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee/buytickets/SBTR"
-    dated_bms = f"{bms_url}/{bms_date}"
-    return check_bms_cinema(
+    bms_url = f"https://in.bookmyshow.com/cinemas/chennai/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee/buytickets/SBTR/{bms_date}"
+    return check_seats_movie_cinema(
         keyword=keyword,
         target_date=target_date,
         venue_code="SBTR",
-        base_url=bms_url,
+        seats_url="https://seats.movie/chennai/cinemas/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee-sbtr",
         theatre_name="SB Cinemas, Poonamallee",
-        primary_url=dated_bms,
-        links=f"• [BookMyShow ({target_date})]({dated_bms})",
+        primary_url=bms_url,
+        links=f"• [BookMyShow ({target_date})]({bms_url})",
     )
 
 
 CHECKERS = [
-    ("INOX National, Arcot Road", "District + BMS", check_inox_arcot),
+    ("INOX National, Arcot Road", "District", check_inox_arcot),
     ("Rakki Cinemas, Ambattur", "District", check_rakki_ambattur),
-    ("GK Cinemas, Porur", "BookMyShow", check_gk_porur),
-    ("SB Cinemas, Poonamallee", "BookMyShow", check_sb_poonamallee),
+    ("GK Cinemas, Porur", "Seats.movie", check_gk_porur),
+    ("SB Cinemas, Poonamallee", "Seats.movie", check_sb_poonamallee),
 ]
 
 
@@ -445,7 +448,7 @@ async def update_keyword(request: Request):
     old_date = get_active_date()
     target_date = new_date if new_date else old_date
 
-    for cid in ["district_1020773", "district_1042635", "bms_gkcp", "bms_sbtr"]:
+    for cid in THEATRE_IDS:
         redis_del(f"alerted:{cid}:{old_kw}:{old_date}")
         redis_del(f"alerted:{cid}:{new_kw.lower()}:{target_date}")
     redis_del(f"last_scan:{old_kw}:{old_date}")
@@ -772,7 +775,7 @@ def dashboard():
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>INOX National, Arcot Road</h3>
-          <span>District + BMS • {active_dt}</span>
+          <span>District • {active_dt}</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
@@ -786,14 +789,14 @@ def dashboard():
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>GK Cinemas, Porur</h3>
-          <span>BookMyShow • {active_dt}</span>
+          <span>Seats.movie • {active_dt}</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>SB Cinemas, Poonamallee</h3>
-          <span>BookMyShow • {active_dt}</span>
+          <span>Seats.movie • {active_dt}</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
@@ -1016,7 +1019,7 @@ def test_notifications():
 def reset_state():
     kw = get_active_keyword().lower()
     dt = get_active_date()
-    for cid in ["district_1020773", "district_1042635", "bms_gkcp", "bms_sbtr"]:
+    for cid in THEATRE_IDS:
         redis_del(f"alerted:{cid}:{kw}:{dt}")
     redis_del(f"last_scan:{kw}:{dt}")
     return {"status": "cleared", "keyword": get_active_keyword(), "date": dt}
