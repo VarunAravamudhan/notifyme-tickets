@@ -1,8 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
-from datetime import datetime, timezone, timedelta
+import time
 import requests
 from curl_cffi import requests as curl_requests
 from fastapi import FastAPI, HTTPException, Request
@@ -23,7 +24,16 @@ VAPID_PUBLIC_KEY = (os.getenv("VAPID_PUBLIC_KEY") or "").strip()
 VAPID_PRIVATE_KEY = (os.getenv("VAPID_PRIVATE_KEY") or "").strip()
 VAPID_CLAIMS = {"sub": "mailto:admin@spiave.in"}
 IST = timezone(timedelta(hours=5, minutes=30))
-THEATRE_IDS = ["district_1020773", "district_1042635", "seats_gkcp", "seats_sbtr"]
+THEATRE_IDS = [
+    "district_1020773",
+    "district_1042635",
+    "venue_gkcp",
+    "venue_sbtr",
+    "seats_gkcp",
+    "seats_sbtr",
+    "bms_gkcp",
+    "bms_sbtr",
+]
 
 
 def redis_cmd(command: list):
@@ -173,7 +183,7 @@ def fetch_html_smart(url: str) -> str:
     resp = requests.get(url, headers=headers, timeout=10)
     if resp.status_code == 200 and "Just a moment" not in resp.text:
         return resp.text
-    cresp = curl_requests.get(url, headers=headers, impersonate="chrome131", timeout=12)
+    cresp = curl_requests.get(url, headers=headers, impersonate="chrome", timeout=12)
     if cresp.status_code != 200:
         raise ValueError(f"HTTP {cresp.status_code}")
     return cresp.text
@@ -219,10 +229,11 @@ def check_district_cinema(keyword: str, target_date: str, cinema_id: str, base_u
         "show_count": show_count,
         "links": links,
         "primary_url": primary_url,
+        "note": "Direct District feed",
     }
 
 
-def check_seats_movie_cinema(keyword: str, target_date: str, venue_code: str, seats_url: str, theatre_name: str, links: str, primary_url: str) -> dict:
+def check_seats_movie_cinema(keyword: str, target_date: str, venue_id: str, seats_url: str, theatre_name: str, links: str, primary_url: str, fallback_note: str = "") -> dict:
     dated_url = f"{seats_url}?date={target_date}"
     html = fetch_html_smart(dated_url)
     dt_obj = datetime.strptime(target_date, "%Y-%m-%d")
@@ -280,14 +291,48 @@ def check_seats_movie_cinema(keyword: str, target_date: str, venue_code: str, se
             show_count = 1
 
     return {
-        "id": f"seats_{venue_code.lower()}",
+        "id": venue_id,
         "theatre": theatre_name,
         "source": "Seats.movie",
         "matched": matched,
         "show_count": show_count,
         "links": links,
         "primary_url": primary_url,
+        "note": fallback_note or "Seats.movie mirror",
     }
+
+
+def is_cf_blocked(resp) -> bool:
+    if resp.status_code != 200:
+        return True
+    txt = resp.text
+    return (
+        "Just a moment" in txt
+        or "cf-browser-verification" in txt
+        or "Attention Required! | Cloudflare" in txt
+    )
+
+
+def parse_bms_html(html: str, keyword: str, bms_date: str) -> int:
+    event_blocks = re.split(r'(?="EventTitle"\s*:)', html)
+    matched_showtimes = set()
+    date_code_hit = False
+
+    for block in event_blocks:
+        if not block.startswith('"EventTitle"'):
+            continue
+        title_match = re.match(r'"EventTitle"\s*:\s*"([^"]+)"', block)
+        event_names = re.findall(r'"EventName"\s*:\s*"([^"]+)"', block)
+        titles = ([title_match.group(1)] if title_match else []) + event_names
+        if any(keyword.lower() in t.lower() for t in titles):
+            for st in re.findall(rf'"ShowDateTime"\s*:\s*"({bms_date}\d{{4}})"', block):
+                matched_showtimes.add(st)
+            if re.search(rf'"ShowDateCode"\s*:\s*"{bms_date}"', block):
+                date_code_hit = True
+
+    if matched_showtimes:
+        return len(matched_showtimes)
+    return 1 if date_code_hit else 0
 
 
 def check_inox_arcot(keyword: str, target_date: str) -> dict:
@@ -300,90 +345,189 @@ def check_inox_arcot(keyword: str, target_date: str) -> dict:
         f"• [BookMyShow ({target_date})]({bms_url})\n"
         f"• [PVR INOX Official]({pvr_url})"
     )
-    res = check_district_cinema(
-        keyword=keyword,
-        target_date=target_date,
-        cinema_id="1020773",
-        base_url=district_url,
-        theatre_name="INOX National, Arcot Road",
-        primary_url=f"{district_url}?fromdate={target_date}",
-        links=links,
-    )
-    if res["show_count"] == 0:
-        try:
-            sm_res = check_seats_movie_cinema(
-                keyword=keyword,
-                target_date=target_date,
-                venue_code="FMCN",
-                seats_url="https://seats.movie/chennai/cinemas/inox-national-arcot-road-fmcn",
-                theatre_name="INOX National, Arcot Road",
-                primary_url=bms_url,
-                links=links,
-            )
-            if sm_res["show_count"] > res["show_count"]:
-                res["matched"] = True
-                res["show_count"] = sm_res["show_count"]
-                res["source"] = "Seats.movie"
-                res["primary_url"] = bms_url
-        except Exception:
-            pass
+    district_err = ""
+    try:
+        res = check_district_cinema(
+            keyword=keyword,
+            target_date=target_date,
+            cinema_id="1020773",
+            base_url=district_url,
+            theatre_name="INOX National, Arcot Road",
+            primary_url=f"{district_url}?fromdate={target_date}",
+            links=links,
+        )
+        if res["show_count"] > 0:
+            return res
+    except Exception as e:
+        district_err = str(e)
+        res = None
+
+    try:
+        sm_res = check_seats_movie_cinema(
+            keyword=keyword,
+            target_date=target_date,
+            venue_id="district_1020773",
+            seats_url="https://seats.movie/chennai/cinemas/inox-national-arcot-road-fmcn",
+            theatre_name="INOX National, Arcot Road",
+            primary_url=bms_url,
+            links=links,
+            fallback_note=f"Fallback after District error: {district_err}" if district_err else "Seats.movie cross-check",
+        )
+        if res is None or sm_res["show_count"] > res["show_count"]:
+            return sm_res
+    except Exception as sm_err:
+        if res is None:
+            return {
+                "theatre": "INOX National, Arcot Road",
+                "source": "District",
+                "error": f"District: {district_err} | Seats.movie: {sm_err}",
+            }
+
     return res
 
 
 def check_rakki_ambattur(keyword: str, target_date: str) -> dict:
     district_url = "https://www.district.in/movies/rakki-rgb-laser-4k-ambattur-CD1042635"
     dated_district = f"{district_url}?fromdate={target_date}"
-    return check_district_cinema(
-        keyword=keyword,
-        target_date=target_date,
-        cinema_id="1042635",
-        base_url=district_url,
-        theatre_name="Rakki Cinemas, Ambattur",
-        primary_url=dated_district,
-        links=(
-            f"• [District ({target_date})]({dated_district})\n"
-            "• [Rakki Official](https://rakkicinemas.com/)"
-        ),
-    )
+    try:
+        return check_district_cinema(
+            keyword=keyword,
+            target_date=target_date,
+            cinema_id="1042635",
+            base_url=district_url,
+            theatre_name="Rakki Cinemas, Ambattur",
+            primary_url=dated_district,
+            links=(
+                f"• [District ({target_date})]({dated_district})\n"
+                "• [Rakki Official](https://rakkicinemas.com/)"
+            ),
+        )
+    except Exception as e:
+        return {
+            "theatre": "Rakki Cinemas, Ambattur",
+            "source": "District",
+            "error": str(e),
+        }
 
 
-def check_gk_porur(keyword: str, target_date: str) -> dict:
+def check_bms_group_sequential(keyword: str, target_date: str) -> list[dict]:
     bms_date = target_date.replace("-", "")
-    bms_url = f"https://in.bookmyshow.com/cinemas/chennai/gk-cinemas-rgb-laser-srl-4d-porur/buytickets/GKCP/{bms_date}"
-    return check_seats_movie_cinema(
-        keyword=keyword,
-        target_date=target_date,
-        venue_code="GKCP",
-        seats_url="https://seats.movie/chennai/cinemas/gk-cinemas-rgb-laser-srl-4d-porur-gkcp",
-        theatre_name="GK Cinemas, Porur",
-        primary_url=bms_url,
-        links=(
-            f"• [BookMyShow ({target_date})]({bms_url})\n"
-            "• [GK Cinemas Official](https://www.gkcinemas.in/)"
-        ),
-    )
+    gk_bms = f"https://in.bookmyshow.com/cinemas/chennai/gk-cinemas-rgb-laser-srl-4d-porur/buytickets/GKCP/{bms_date}"
+    sb_bms = f"https://in.bookmyshow.com/cinemas/chennai/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee/buytickets/SBTR/{bms_date}"
+    venues = [
+        {
+            "id": "venue_gkcp",
+            "theatre": "GK Cinemas, Porur",
+            "bms_url": gk_bms,
+            "seats_url": "https://seats.movie/chennai/cinemas/gk-cinemas-rgb-laser-srl-4d-porur-gkcp",
+            "links": (
+                f"• [BookMyShow ({target_date})]({gk_bms})\n"
+                "• [GK Cinemas Official](https://www.gkcinemas.in/)"
+            ),
+        },
+        {
+            "id": "venue_sbtr",
+            "theatre": "SB Cinemas, Poonamallee",
+            "bms_url": sb_bms,
+            "seats_url": "https://seats.movie/chennai/cinemas/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee-sbtr",
+            "links": f"• [BookMyShow ({target_date})]({sb_bms})",
+        },
+    ]
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-IN,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
+    }
 
+    working_session = None
+    working_profile = ""
+    last_err = "BMS unavailable"
+    first_html = ""
 
-def check_sb_poonamallee(keyword: str, target_date: str) -> dict:
-    bms_date = target_date.replace("-", "")
-    bms_url = f"https://in.bookmyshow.com/cinemas/chennai/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee/buytickets/SBTR/{bms_date}"
-    return check_seats_movie_cinema(
-        keyword=keyword,
-        target_date=target_date,
-        venue_code="SBTR",
-        seats_url="https://seats.movie/chennai/cinemas/sb-cinemas-sri-bhagavathi-4k-atmos-poonamallee-sbtr",
-        theatre_name="SB Cinemas, Poonamallee",
-        primary_url=bms_url,
-        links=f"• [BookMyShow ({target_date})]({bms_url})",
-    )
+    for profile in ["safari17_0", "safari", "chrome"]:
+        s = None
+        try:
+            s = curl_requests.Session(impersonate=profile)
+            s.get("https://in.bookmyshow.com/explore/home/chennai", headers=headers, timeout=8)
+            resp = s.get(
+                venues[0]["bms_url"],
+                headers={**headers, "Referer": "https://in.bookmyshow.com/explore/home/chennai"},
+                timeout=10,
+            )
+            if not is_cf_blocked(resp):
+                working_session = s
+                working_profile = profile
+                first_html = resp.text
+                break
+            last_err = f"BMS HTTP {resp.status_code} ({profile})"
+            s.close()
+        except Exception as e:
+            last_err = f"BMS error ({profile}): {str(e)[:45]}"
+            if s is not None:
+                s.close()
 
+    results = []
 
-CHECKERS = [
-    ("INOX National, Arcot Road", "District", check_inox_arcot),
-    ("Rakki Cinemas, Ambattur", "District", check_rakki_ambattur),
-    ("GK Cinemas, Porur", "Seats.movie", check_gk_porur),
-    ("SB Cinemas, Poonamallee", "Seats.movie", check_sb_poonamallee),
-]
+    try:
+        for idx, venue in enumerate(venues):
+            html = ""
+            bms_reason = last_err
+
+            if working_session is not None:
+                if idx == 0:
+                    html = first_html
+                else:
+                    time.sleep(1.2)
+                    try:
+                        resp = working_session.get(
+                            venue["bms_url"],
+                            headers={**headers, "Referer": "https://in.bookmyshow.com/explore/home/chennai"},
+                            timeout=10,
+                        )
+                        if not is_cf_blocked(resp):
+                            html = resp.text
+                        else:
+                            bms_reason = f"BMS HTTP {resp.status_code} ({working_profile})"
+                    except Exception as e:
+                        bms_reason = f"BMS error: {str(e)[:45]}"
+
+            if html:
+                show_count = parse_bms_html(html, keyword, bms_date)
+                results.append({
+                    "id": venue["id"],
+                    "theatre": venue["theatre"],
+                    "source": "BookMyShow",
+                    "matched": show_count > 0,
+                    "show_count": show_count,
+                    "links": venue["links"],
+                    "primary_url": venue["bms_url"],
+                    "note": f"Direct BookMyShow ({working_profile})",
+                })
+            else:
+                try:
+                    results.append(
+                        check_seats_movie_cinema(
+                            keyword=keyword,
+                            target_date=target_date,
+                            venue_id=venue["id"],
+                            seats_url=venue["seats_url"],
+                            theatre_name=venue["theatre"],
+                            links=venue["links"],
+                            primary_url=venue["bms_url"],
+                            fallback_note=f"Fallback after {bms_reason}",
+                        )
+                    )
+                except Exception as e:
+                    results.append({
+                        "theatre": venue["theatre"],
+                        "source": "BookMyShow / Seats.movie",
+                        "error": f"{bms_reason} | Seats.movie: {e}",
+                    })
+    finally:
+        if working_session is not None:
+            working_session.close()
+
+    return results
 
 
 @app.get("/bg.jpg")
@@ -507,23 +651,23 @@ def dashboard():
     active_dt = get_active_date()
     tg_count = len(get_subscribers())
     web_count = len(get_web_push_subs())
-    html = f"""<!DOCTYPE html>
+    html = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Spiave Radar • {active_kw}</title>
+  <title>Spiave Radar • __ACTIVE_KW__</title>
   <style>
-    :root {{
+    :root {
       --card: rgba(9, 13, 22, 0.16);
       --inner: rgba(6, 10, 18, 0.22);
       --border: rgba(255, 255, 255, 0.28);
       --text: #ffffff;
       --muted: #f1f5f9;
       --accent: #10b981;
-    }}
-    * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-    body {{
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body {
       background: #06090f;
       color: var(--text);
       min-height: 100vh;
@@ -533,15 +677,15 @@ def dashboard():
       padding: 20px;
       position: relative;
       overflow-x: hidden;
-    }}
-    .bg-layer {{
+    }
+    .bg-layer {
       position: fixed;
       inset: 0;
-      background: url("{BG_IMAGE_URL}") center center / cover no-repeat;
+      background: url("__BG_IMAGE_URL__") center center / cover no-repeat;
       filter: brightness(1.22) contrast(1.06);
       z-index: -1;
-    }}
-    .container {{
+    }
+    .container {
       width: 100%;
       max-width: 540px;
       background: var(--card);
@@ -551,21 +695,21 @@ def dashboard():
       border-radius: 22px;
       padding: 26px;
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
-    }}
-    .header {{
+    }
+    .header {
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
       gap: 10px;
       margin-bottom: 18px;
-    }}
-    .badge-group {{
+    }
+    .badge-group {
       display: flex;
       flex-direction: column;
       align-items: flex-end;
       gap: 6px;
-    }}
-    .badge {{
+    }
+    .badge {
       display: inline-flex;
       align-items: center;
       gap: 8px;
@@ -578,32 +722,32 @@ def dashboard():
       font-weight: 700;
       letter-spacing: 0.5px;
       text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
-    }}
-    .dot {{
+    }
+    .dot {
       width: 8px;
       height: 8px;
       background: var(--accent);
       border-radius: 50%;
       animation: pulse 1.5s infinite;
-    }}
-    @keyframes pulse {{
-      0% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.8); }}
-      70% {{ box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }}
-      100% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
-    }}
-    .title-area h1 {{
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.8); }
+      70% { box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+    }
+    .title-area h1 {
       font-size: 25px;
       font-weight: 800;
       letter-spacing: -0.5px;
       text-shadow: 0 2px 10px rgba(0, 0, 0, 0.95), 0 0 20px rgba(0, 0, 0, 0.8);
-    }}
-    .title-area p {{
+    }
+    .title-area p {
       color: var(--muted);
       font-size: 12px;
       margin-top: 4px;
       text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
-    }}
-    .admin-btn {{
+    }
+    .admin-btn {
       background: rgba(0, 0, 0, 0.45);
       color: #e2e8f0;
       border: 1px solid rgba(255, 255, 255, 0.24);
@@ -612,51 +756,51 @@ def dashboard():
       font-size: 11px;
       font-weight: 600;
       cursor: pointer;
-    }}
-    .timer-box {{
+    }
+    .timer-box {
       background: var(--inner);
       border: 1px solid var(--border);
       border-radius: 16px;
       padding: 16px;
       text-align: center;
       margin: 16px 0;
-    }}
-    .timer-label {{
+    }
+    .timer-label {
       font-size: 11px;
       text-transform: uppercase;
       letter-spacing: 1.2px;
       color: var(--muted);
       text-shadow: 0 1px 6px rgba(0, 0, 0, 0.95);
-    }}
-    .timer-value {{
+    }
+    .timer-value {
       font-size: 42px;
       font-weight: 800;
       font-variant-numeric: tabular-nums;
       margin: 4px 0;
       color: #fff;
       text-shadow: 0 2px 14px rgba(0, 0, 0, 0.95), 0 0 24px rgba(0, 0, 0, 0.75);
-    }}
-    .progress-bar {{
+    }
+    .progress-bar {
       width: 100%;
       height: 6px;
       background: rgba(255, 255, 255, 0.24);
       border-radius: 999px;
       overflow: hidden;
       margin-top: 8px;
-    }}
-    .progress-fill {{
+    }
+    .progress-fill {
       height: 100%;
       width: 100%;
       background: linear-gradient(90deg, #059669, #34d399);
       transition: width 1s linear;
-    }}
-    .theatres {{
+    }
+    .theatres {
       display: flex;
       flex-direction: column;
       gap: 10px;
       margin-bottom: 16px;
-    }}
-    .theatre-card {{
+    }
+    .theatre-card {
       background: var(--inner);
       border: 1px solid var(--border);
       border-radius: 14px;
@@ -665,48 +809,60 @@ def dashboard():
       justify-content: space-between;
       align-items: center;
       gap: 10px;
-    }}
-    .theatre-info h3 {{
+    }
+    .theatre-info h3 {
       font-size: 15px;
       font-weight: 700;
       text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
-    }}
-    .theatre-info span {{
+    }
+    .theatre-info .sub {
+      display: block;
       font-size: 12px;
       color: var(--muted);
+      margin-top: 2px;
       text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
-    }}
-    .status-pill {{
+    }
+    .theatre-info .note {
+      display: block;
+      font-size: 11px;
+      color: #cbd5e1;
+      margin-top: 2px;
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.95);
+    }
+    .src-bms { color: #6ee7b7; font-weight: 700; }
+    .src-seats { color: #fde68a; font-weight: 700; }
+    .src-dist { color: #93c5fd; font-weight: 700; }
+    .status-pill {
       padding: 6px 12px;
       border-radius: 8px;
       font-size: 12px;
       font-weight: 700;
       white-space: nowrap;
-    }}
-    .status-waiting {{
+    }
+    .status-waiting {
       background: rgba(0, 0, 0, 0.35);
       border: 1px solid rgba(255, 255, 255, 0.25);
       color: #ffffff;
       text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
-    }}
-    .status-open {{
+    }
+    .status-open {
       background: rgba(239, 68, 68, 0.32);
       color: #fecaca;
       border: 1px solid rgba(239, 68, 68, 0.65);
       text-decoration: none;
-    }}
-    .status-err {{
+    }
+    .status-err {
       background: rgba(245, 158, 11, 0.28);
       color: #fde68a;
       border: 1px solid rgba(245, 158, 11, 0.6);
-    }}
-    .alert-grid {{
+    }
+    .alert-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 10px;
       margin-bottom: 16px;
-    }}
-    .alert-btn {{
+    }
+    .alert-btn {
       display: flex;
       justify-content: center;
       align-items: center;
@@ -721,13 +877,13 @@ def dashboard():
       background: rgba(16, 185, 129, 0.24);
       color: #ffffff;
       text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
-    }}
-    .alert-btn.primary {{
+    }
+    .alert-btn.primary {
       background: var(--accent);
       color: #042f2e;
       text-shadow: none;
-    }}
-    .footer {{
+    }
+    .footer {
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -736,8 +892,8 @@ def dashboard():
       border-top: 1px solid var(--border);
       padding-top: 14px;
       text-shadow: 0 1px 8px rgba(0, 0, 0, 0.95);
-    }}
-    .scan-btn {{
+    }
+    .scan-btn {
       background: rgba(0, 0, 0, 0.42);
       color: white;
       border: 1px solid var(--border);
@@ -746,9 +902,9 @@ def dashboard():
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
-    }}
-    .scan-btn:hover {{ background: rgba(255, 255, 255, 0.25); }}
-    .scan-btn:disabled {{ opacity: 0.5; cursor: not-allowed; }}
+    }
+    .scan-btn:hover { background: rgba(255, 255, 255, 0.25); }
+    .scan-btn:disabled { opacity: 0.5; cursor: not-allowed; }
   </style>
 </head>
 <body>
@@ -756,8 +912,8 @@ def dashboard():
   <div class="container">
     <div class="header">
       <div class="title-area">
-        <h1 id="movie-title">🎯 {active_kw}</h1>
-        <p id="movie-sub">Date: {active_dt} • {tg_count} Telegram • {web_count} Web</p>
+        <h1 id="movie-title">🎯 __ACTIVE_KW__</h1>
+        <p id="movie-sub">Date: __ACTIVE_DT__ • __TG_COUNT__ Telegram • __WEB_COUNT__ Web</p>
       </div>
       <div class="badge-group">
         <div class="badge"><div class="dot"></div> LIVE 24/7</div>
@@ -775,35 +931,35 @@ def dashboard():
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>INOX National, Arcot Road</h3>
-          <span>District • {active_dt}</span>
+          <span class="sub">District • __ACTIVE_DT__</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>Rakki Cinemas, Ambattur</h3>
-          <span>District • {active_dt}</span>
+          <span class="sub">District • __ACTIVE_DT__</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>GK Cinemas, Porur</h3>
-          <span>Seats.movie • {active_dt}</span>
+          <span class="sub">BookMyShow • __ACTIVE_DT__</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
       <div class="theatre-card">
         <div class="theatre-info">
           <h3>SB Cinemas, Poonamallee</h3>
-          <span>Seats.movie • {active_dt}</span>
+          <span class="sub">BookMyShow • __ACTIVE_DT__</span>
         </div>
         <span class="status-pill status-waiting">Loading...</span>
       </div>
     </div>
 
     <div class="alert-grid">
-      <button class="alert-btn primary" id="web-push-btn" onclick="enableWebPush()">🔔 Enable Web Alerts</button>
+      <button class="alert-btn primary" id="web-push-btn" onclick="enableWebPush(false)">🔔 Enable Web Alerts</button>
       <a class="alert-btn" href="tg://resolve?domain=spiave_notifyme_bot&start=join">✈️ Join Telegram Bot</a>
     </div>
 
@@ -814,61 +970,70 @@ def dashboard():
   </div>
 
   <script>
-    const VAPID_PUBLIC_KEY = "{VAPID_PUBLIC_KEY}";
-    const TG_COUNT = {tg_count};
-    const WEB_COUNT = {web_count};
-    let currentDate = "{active_dt}";
+    const VAPID_PUBLIC_KEY = "__VAPID_PUBLIC_KEY__";
+    const TG_COUNT = __TG_COUNT__;
+    const WEB_COUNT = __WEB_COUNT__;
+    let currentDate = "__ACTIVE_DT__";
     let seconds = 60;
 
-    function urlBase64ToUint8Array(base64String) {{
+    function urlBase64ToUint8Array(base64String) {
       const padding = "=".repeat((4 - base64String.length % 4) % 4);
       const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
       const rawData = window.atob(base64);
       const outputArray = new Uint8Array(rawData.length);
-      for (let i = 0; i < rawData.length; ++i) {{
+      for (let i = 0; i < rawData.length; ++i) {
         outputArray[i] = rawData.charCodeAt(i);
-      }}
+      }
       return outputArray;
-    }}
+    }
 
-    async function enableWebPush() {{
+    async function enableWebPush(silent) {
       const btn = document.getElementById("web-push-btn");
-      if (!("serviceWorker" in navigator) || !("PushManager" in window)) {{
-        alert("Web Push is not supported in this browser. On iPhone, tap Share -> Add to Home Screen first.");
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+        if (!silent) alert("Web Push is not supported in this browser. On iPhone, tap Share -> Add to Home Screen first.");
         return;
-      }}
-      if (!VAPID_PUBLIC_KEY) {{
-        alert("VAPID_PUBLIC_KEY is not configured on the server yet.");
+      }
+      if (!VAPID_PUBLIC_KEY) {
+        if (!silent) alert("VAPID_PUBLIC_KEY is not configured on the server yet.");
         return;
-      }}
-      try {{
-        btn.textContent = "⏳ Enabling...";
-        const perm = await Notification.requestPermission();
-        if (perm !== "granted") {{
-          btn.textContent = "🔕 Permission Denied";
+      }
+      try {
+        if (!silent) {
+          btn.textContent = "⏳ Enabling...";
+          const perm = await Notification.requestPermission();
+          if (perm !== "granted") {
+            btn.textContent = "🔕 Permission Denied";
+            return;
+          }
+        } else if (Notification.permission !== "granted") {
           return;
-        }}
+        }
         const reg = await navigator.serviceWorker.register("/sw.js");
         await navigator.serviceWorker.ready;
-        const sub = await reg.pushManager.subscribe({{
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
-        }});
-        const res = await fetch("/push/subscribe", {{
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
+          });
+        }
+        const res = await fetch("/push/subscribe", {
           method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify(sub)
-        }});
-        if (res.ok) {{
+        });
+        if (res.ok) {
           btn.textContent = "✅ Web Alerts Active";
-        }}
-      }} catch (e) {{
-        alert("Push setup error: " + e.message);
-        btn.textContent = "🔔 Enable Web Alerts";
-      }}
-    }}
+        }
+      } catch (e) {
+        if (!silent) {
+          alert("Push setup error: " + e.message);
+          btn.textContent = "🔔 Enable Web Alerts";
+        }
+      }
+    }
 
-    async function changeMovie() {{
+    async function changeMovie() {
       const newMovie = prompt("Enter movie keyword to track (e.g. DOOMSDAY, RAMAYANA):");
       if (!newMovie || !newMovie.trim()) return;
       const newDate = prompt("Enter target release date (YYYY-MM-DD):", currentDate);
@@ -876,112 +1041,126 @@ def dashboard():
       const pin = prompt("Enter Admin PIN:");
       if (!pin) return;
 
-      const res = await fetch("/admin/keyword", {{
+      const res = await fetch("/admin/keyword", {
         method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ keyword: newMovie.trim(), date: newDate.trim(), pin: pin.trim() }})
-      }});
-      if (res.status === 401) {{
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keyword: newMovie.trim(), date: newDate.trim(), pin: pin.trim() })
+      });
+      if (res.status === 401) {
         alert("❌ Wrong Admin PIN!");
         return;
-      }}
-      if (!res.ok) {{
+      }
+      if (!res.ok) {
         alert("Failed to update movie or date (use YYYY-MM-DD).");
         return;
-      }}
+      }
       currentDate = newDate.trim();
       document.getElementById("movie-title").textContent = "🎯 " + newMovie.trim();
-      document.getElementById("movie-sub").textContent = `Date: ${{currentDate}} • ${{TG_COUNT}} Telegram • ${{WEB_COUNT}} Web`;
+      document.getElementById("movie-sub").textContent = `Date: ${currentDate} • ${TG_COUNT} Telegram • ${WEB_COUNT} Web`;
       await triggerScan(true);
-    }}
+    }
 
-    function renderResults(data) {{
+    function sourceClass(src) {
+      if (src === "BookMyShow") return "src-bms";
+      if (src === "Seats.movie") return "src-seats";
+      return "src-dist";
+    }
+
+    function renderResults(data) {
       const container = document.getElementById("theatres");
       if (!data || !data.results) return;
-      if (data.keyword) {{
+      if (data.keyword) {
         document.getElementById("movie-title").textContent = "🎯 " + data.keyword;
-      }}
-      if (data.date) {{
+      }
+      if (data.date) {
         currentDate = data.date;
-        document.getElementById("movie-sub").textContent = `Date: ${{currentDate}} • ${{TG_COUNT}} Telegram • ${{WEB_COUNT}} Web`;
-      }}
+        document.getElementById("movie-sub").textContent = `Date: ${currentDate} • ${TG_COUNT} Telegram • ${WEB_COUNT} Web`;
+      }
 
-      container.innerHTML = data.results.map(item => {{
+      container.innerHTML = data.results.map(item => {
         const open = item.matched === true;
         const hasErr = Boolean(item.error);
-        const src = item.source ? `${{item.source}} • ` : "";
+        const srcName = item.source || "Unknown";
+        const srcTag = `<span class="${sourceClass(srcName)}">${srcName}</span>`;
         let statusHtml = `<span class="status-pill status-waiting">NOT OPEN</span>`;
-        let subText = `${{src}}${{currentDate}}`;
+        let subHtml = `Source: ${srcTag} • ${currentDate}`;
+        let noteText = item.note || "";
 
-        if (hasErr) {{
+        if (hasErr) {
           statusHtml = `<span class="status-pill status-err">⚠️ BLOCKED</span>`;
-          subText = src + item.error;
-        }} else if (open) {{
-          const countTag = item.show_count ? ` (${{item.show_count}} show${{item.show_count > 1 ? 's' : ''}})` : "";
-          statusHtml = `<a href="${{item.primary_url || '#'}}" target="_blank" class="status-pill status-open">🚨 BOOK NOW</a>`;
-          subText = `Live for ${{currentDate}}${{countTag}}`;
-        }}
+          noteText = item.error;
+        } else if (open) {
+          const countTag = item.show_count ? ` (${item.show_count} show${item.show_count > 1 ? 's' : ''})` : "";
+          statusHtml = `<a href="${item.primary_url || '#'}" target="_blank" class="status-pill status-open">🚨 BOOK NOW</a>`;
+          subHtml = `Source: ${srcTag} • Live${countTag}`;
+        }
 
         return `
           <div class="theatre-card">
             <div class="theatre-info">
-              <h3>${{item.theatre || item.checker}}</h3>
-              <span>${{subText}}</span>
+              <h3>${item.theatre || item.checker}</h3>
+              <span class="sub">${subHtml}</span>
+              ${noteText ? `<span class="note">${noteText}</span>` : ""}
             </div>
-            ${{statusHtml}}
+            ${statusHtml}
           </div>
         `;
-      }}).join("");
+      }).join("");
 
-      if (data.checked_at) {{
+      if (data.checked_at) {
         document.getElementById("last-checked").textContent = "Last scan: " + data.checked_at;
-      }}
-    }}
+      }
+    }
 
-    async function loadCachedStatus() {{
-      try {{
+    async function loadCachedStatus() {
+      try {
         const res = await fetch("/status");
         const data = await res.json();
         renderResults(data);
-      }} catch (e) {{}}
-    }}
+      } catch (e) {}
+    }
 
-    async function triggerScan(manual = false) {{
+    async function triggerScan(manual = false) {
       const btn = document.getElementById("scan-btn");
-      if (manual) {{
+      if (manual) {
         btn.disabled = true;
         btn.textContent = "Scanning...";
-      }}
-      try {{
+      }
+      try {
         const res = await fetch("/check");
         const data = await res.json();
         renderResults(data);
         seconds = 60;
-      }} catch (e) {{}}
-      if (manual) {{
+      } catch (e) {}
+      if (manual) {
         btn.disabled = false;
         btn.textContent = "Scan Now";
-      }}
-    }}
+      }
+    }
 
-    if ("Notification" in window && Notification.permission === "granted") {{
-      document.getElementById("web-push-btn").textContent = "✅ Web Alerts Active";
-    }}
-
-    setInterval(() => {{
+    setInterval(() => {
       seconds--;
-      if (seconds <= 0) {{
+      if (seconds <= 0) {
         seconds = 60;
         loadCachedStatus();
-      }}
+      }
       document.getElementById("countdown").textContent = seconds + "s";
       document.getElementById("progress").style.width = ((seconds / 60) * 100) + "%";
-    }}, 1000);
+    }, 1000);
 
+    enableWebPush(true);
     loadCachedStatus();
   </script>
 </body>
 </html>"""
+    html = (
+        html.replace("__ACTIVE_KW__", active_kw)
+        .replace("__ACTIVE_DT__", active_dt)
+        .replace("__BG_IMAGE_URL__", BG_IMAGE_URL)
+        .replace("__TG_COUNT__", str(tg_count))
+        .replace("__WEB_COUNT__", str(web_count))
+        .replace("__VAPID_PUBLIC_KEY__", VAPID_PUBLIC_KEY)
+    )
     return HTMLResponse(content=html)
 
 
@@ -1025,81 +1204,90 @@ def reset_state():
     return {"status": "cleared", "keyword": get_active_keyword(), "date": dt}
 
 
-def evaluate_checker(item, kw: str, dt: str) -> dict:
-    theatre_name, source_name, checker = item
-    try:
-        data = checker(kw, dt)
-        state_key = f"alerted:{data['id']}:{kw.lower()}:{dt}"
-        prev_count = get_alerted_count(state_key)
-        curr_count = data.get("show_count", 1 if data["matched"] else 0)
-
-        if data["matched"] and curr_count > prev_count:
-            heading = (
-                f"🚨 *BOOKINGS OPEN ({dt})!* 🚨"
-                if prev_count == 0
-                else f"🔥 *NEW SHOWS ADDED ({dt})!* 🔥 ({prev_count} → {curr_count} shows)"
-            )
-            msg = (
-                f"{heading}\n\n"
-                f"🎬 *Movie:* {kw}\n"
-                f"📍 *Theatre:* {data['theatre']}\n"
-                f"🎟️ *Active Shows:* {curr_count}\n\n"
-                f"*Book Instantly:*\n{data['links']}"
-            )
-            tg_resps = broadcast_telegram(msg)
-            web_resps = broadcast_web_push(
-                title=f"🚨 {kw} ({curr_count} shows) at {data['theatre']}!",
-                body=f"Date: {dt} • Tap now to book tickets immediately.",
-                url=data["primary_url"],
-            )
-            any_ok = (
-                any(r.get("response", {}).get("ok") for r in tg_resps)
-                or any(r.get("ok") for r in web_resps)
-            )
-            if any_ok:
-                set_alerted_count(state_key, curr_count)
-                return {
-                    "theatre": data["theatre"],
-                    "source": data.get("source", source_name),
-                    "status": "ALERT_SENT",
-                    "matched": True,
-                    "show_count": curr_count,
-                    "telegram_notified": len(tg_resps),
-                    "web_notified": len(web_resps),
-                    "primary_url": data["primary_url"],
-                }
-            return {
-                "theatre": data["theatre"],
-                "source": data.get("source", source_name),
-                "status": "NOTIFICATION_FAILED",
-                "matched": True,
-                "show_count": curr_count,
-                "telegram_detail": tg_resps,
-                "web_detail": web_resps,
-            }
-
+def process_alert(data: dict, kw: str, dt: str) -> dict:
+    if data.get("error"):
         return {
             "theatre": data["theatre"],
-            "source": data.get("source", source_name),
-            "status": "CHECKED",
-            "matched": data["matched"],
-            "show_count": curr_count,
-            "primary_url": data["primary_url"],
+            "source": data.get("source", "Unknown"),
+            "error": data["error"],
         }
-    except Exception as e:
+
+    state_key = f"alerted:{data['id']}:{kw.lower()}:{dt}"
+    prev_count = get_alerted_count(state_key)
+    curr_count = data.get("show_count", 1 if data["matched"] else 0)
+    source = data.get("source", "Unknown")
+
+    if data["matched"] and curr_count > prev_count:
+        heading = (
+            f"🚨 *BOOKINGS OPEN ({dt})!* 🚨"
+            if prev_count == 0
+            else f"🔥 *NEW SHOWS ADDED ({dt})!* 🔥 ({prev_count} → {curr_count} shows)"
+        )
+        msg = (
+            f"{heading}\n\n"
+            f"🎬 *Movie:* {kw}\n"
+            f"📍 *Theatre:* {data['theatre']}\n"
+            f"📡 *Source:* {source}\n"
+            f"🎟️ *Active Shows:* {curr_count}\n\n"
+            f"*Book Instantly:*\n{data['links']}"
+        )
+        tg_resps = broadcast_telegram(msg)
+        web_resps = broadcast_web_push(
+            title=f"🚨 {kw} ({curr_count} show{'s' if curr_count != 1 else ''}) at {data['theatre']}!",
+            body=f"Source: {source} • {dt} • Tap now to book immediately.",
+            url=data["primary_url"],
+        )
+        any_ok = (
+            any(r.get("response", {}).get("ok") for r in tg_resps)
+            or any(r.get("ok") for r in web_resps)
+        )
+        if any_ok:
+            set_alerted_count(state_key, curr_count)
+            return {
+                "theatre": data["theatre"],
+                "source": source,
+                "note": data.get("note", ""),
+                "status": "ALERT_SENT",
+                "matched": True,
+                "show_count": curr_count,
+                "telegram_notified": len(tg_resps),
+                "web_notified": len(web_resps),
+                "primary_url": data["primary_url"],
+            }
         return {
-            "theatre": theatre_name,
-            "source": source_name,
-            "error": str(e),
+            "theatre": data["theatre"],
+            "source": source,
+            "note": data.get("note", ""),
+            "status": "NOTIFICATION_FAILED",
+            "matched": True,
+            "show_count": curr_count,
+            "telegram_detail": tg_resps,
+            "web_detail": web_resps,
         }
+
+    return {
+        "theatre": data["theatre"],
+        "source": source,
+        "note": data.get("note", ""),
+        "status": "CHECKED",
+        "matched": data["matched"],
+        "show_count": curr_count,
+        "primary_url": data["primary_url"],
+    }
 
 
 @app.get("/check")
 def run_checks():
     kw = get_active_keyword()
     dt = get_active_date()
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        results = list(executor.map(lambda item: evaluate_checker(item, kw, dt), CHECKERS))
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        f_inox = executor.submit(check_inox_arcot, kw, dt)
+        f_rakki = executor.submit(check_rakki_ambattur, kw, dt)
+        f_bms = executor.submit(check_bms_group_sequential, kw, dt)
+        raw_results = [f_inox.result(), f_rakki.result()] + f_bms.result()
+
+    results = [process_alert(item, kw, dt) for item in raw_results]
 
     payload = {
         "keyword": kw,
