@@ -3,10 +3,11 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
+import threading
 import time
 import requests
 from curl_cffi import requests as curl_requests
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pywebpush import webpush, WebPushException
 
@@ -24,6 +25,7 @@ VAPID_PUBLIC_KEY = (os.getenv("VAPID_PUBLIC_KEY") or "").strip()
 VAPID_PRIVATE_KEY = (os.getenv("VAPID_PRIVATE_KEY") or "").strip()
 VAPID_CLAIMS = {"sub": "mailto:admin@spiave.in"}
 IST = timezone(timedelta(hours=5, minutes=30))
+SCAN_LOCK = threading.Lock()
 THEATRE_IDS = [
     "district_1020773",
     "district_1042635",
@@ -604,6 +606,73 @@ async def update_keyword(request: Request):
     return {"ok": True, "keyword": new_kw, "date": target_date}
 
 
+@app.post("/admin/dry-run")
+async def admin_dry_run(request: Request):
+    body = await request.json()
+    pin = str(body.get("pin") or "").strip()
+    keyword = str(body.get("keyword") or "").strip()
+    target_date = str(body.get("date") or "").strip()
+    my_sub = body.get("subscription")
+
+    if not ADMIN_PIN or pin != ADMIN_PIN:
+        raise HTTPException(status_code=401, detail="Invalid Admin PIN")
+    if not keyword:
+        raise HTTPException(status_code=400, detail="Keyword cannot be empty")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", target_date):
+        raise HTTPException(status_code=400, detail="Date must be YYYY-MM-DD")
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        f_inox = executor.submit(check_inox_arcot, keyword, target_date)
+        f_rakki = executor.submit(check_rakki_ambattur, keyword, target_date)
+        f_bms = executor.submit(check_bms_group_sequential, keyword, target_date)
+        results = [f_inox.result(), f_rakki.result()] + f_bms.result()
+
+    tg_sent = []
+    web_sent = []
+
+    for item in results:
+        if item.get("matched"):
+            source = item.get("source", "Unknown")
+            count = item.get("show_count", 1)
+            if CHAT_ID:
+                msg = (
+                    f"🧪 *[PRIVATE TEST] BOOKINGS OPEN ({target_date})!*\n\n"
+                    f"🎬 *Movie:* {keyword}\n"
+                    f"📍 *Theatre:* {item['theatre']}\n"
+                    f"📡 *Source:* {source}\n"
+                    f"🎟️ *Active Shows:* {count}\n\n"
+                    f"*Book Instantly:*\n{item['links']}"
+                )
+                tg_sent.append(send_telegram_to(CHAT_ID, msg))
+            if my_sub and VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY:
+                try:
+                    payload = json.dumps({
+                        "title": f"🧪 [TEST] {keyword} ({count}) at {item['theatre']}",
+                        "body": f"Source: {source} • {target_date} • Sent only to you",
+                        "url": item.get("primary_url") or "https://spiave.in",
+                    })
+                    webpush(
+                        subscription_info=my_sub,
+                        data=payload,
+                        vapid_private_key=VAPID_PRIVATE_KEY,
+                        vapid_claims=VAPID_CLAIMS,
+                        timeout=8,
+                    )
+                    web_sent.append({"theatre": item["theatre"], "ok": True})
+                except Exception as e:
+                    web_sent.append({"theatre": item["theatre"], "ok": False, "error": str(e)})
+
+    return {
+        "mode": "private_dry_run",
+        "keyword": keyword,
+        "date": target_date,
+        "checked_at": datetime.now(IST).strftime("%I:%M:%S %p IST"),
+        "results": results,
+        "telegram_sent_to_owner": len(tg_sent),
+        "web_push_sent_to_device": web_sent,
+    }
+
+
 @app.post("/telegram-webhook")
 async def telegram_webhook(request: Request):
     update = await request.json()
@@ -918,6 +987,7 @@ def dashboard():
       <div class="badge-group">
         <div class="badge"><div class="dot"></div> LIVE 24/7</div>
         <button class="admin-btn" onclick="changeMovie()">🔒 Change Movie / Date</button>
+        <button class="admin-btn" onclick="runPrivateTest()">🧪 Private Test</button>
       </div>
     </div>
 
@@ -1060,6 +1130,56 @@ def dashboard():
       await triggerScan(true);
     }
 
+    async function runPrivateTest() {
+      const istToday = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+      const testMovie = prompt("Private test movie keyword (does NOT notify others):", "Train");
+      if (!testMovie || !testMovie.trim()) return;
+      const testDate = prompt("Private test date (YYYY-MM-DD):", istToday);
+      if (!testDate || !testDate.trim()) return;
+      const pin = prompt("Enter Admin PIN:");
+      if (!pin) return;
+
+      let mySub = null;
+      if ("serviceWorker" in navigator && "PushManager" in window) {
+        try {
+          const reg = await navigator.serviceWorker.ready;
+          mySub = await reg.pushManager.getSubscription();
+        } catch (e) {}
+      }
+
+      const btn = document.getElementById("scan-btn");
+      btn.disabled = true;
+      btn.textContent = "Testing...";
+      try {
+        const res = await fetch("/admin/dry-run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            keyword: testMovie.trim(),
+            date: testDate.trim(),
+            pin: pin.trim(),
+            subscription: mySub ? mySub.toJSON() : null
+          })
+        });
+        if (res.status === 401) {
+          alert("❌ Wrong Admin PIN!");
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) {
+          alert(data.detail || "Private test failed.");
+          return;
+        }
+        renderResults(data);
+        alert(`Private test done! Sent ${data.telegram_sent_to_owner} Telegram + ${data.web_push_sent_to_device.length} Web alerts ONLY to you.`);
+      } catch (e) {
+        alert("Test error: " + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Scan Now";
+      }
+    }
+
     function sourceClass(src) {
       if (src === "BookMyShow") return "src-bms";
       if (src === "Seats.movie") return "src-seats";
@@ -1175,22 +1295,24 @@ def cached_status():
 
 
 @app.get("/test-notifications")
-def test_notifications():
+def test_notifications(pin: str = ""):
+    if not ADMIN_PIN or pin.strip() != ADMIN_PIN:
+        raise HTTPException(status_code=401, detail="Add ?pin=YOUR_PIN to test")
     kw = get_active_keyword()
     dt = get_active_date()
-    tg_resp = broadcast_telegram(f"✅ *Test Alert:* Spiave Ticket Radar ({kw} • {dt}) is live on Telegram & Web!")
-    web_resp = broadcast_web_push(
-        title=f"🎯 Spiave Radar ({kw})",
-        body=f"Tracking {dt}! Website push notifications are active.",
-        url="https://spiave.in",
+    tg_resp = (
+        send_telegram_to(
+            CHAT_ID,
+            f"✅ *Private Test Alert:* Spiave Ticket Radar ({kw} • {dt}) is live (sent only to you).",
+        )
+        if CHAT_ID
+        else {"ok": False, "error": "CHAT_ID not set"}
     )
     return {
+        "mode": "admin_only",
         "keyword": kw,
         "date": dt,
-        "telegram_subscribers": len(get_subscribers()),
-        "web_subscribers": len(get_web_push_subs()),
-        "telegram_responses": tg_resp,
-        "web_responses": web_resp,
+        "telegram_response": tg_resp,
     }
 
 
@@ -1297,3 +1419,18 @@ def run_checks():
     }
     redis_set(f"last_scan:{kw.lower()}:{dt}", json.dumps(payload))
     return payload
+
+
+def run_background_scan():
+    if not SCAN_LOCK.acquire(blocking=False):
+        return
+    try:
+        run_checks()
+    finally:
+        SCAN_LOCK.release()
+
+
+@app.get("/cron")
+def cron_trigger(background_tasks: BackgroundTasks):
+    background_tasks.add_task(run_background_scan)
+    return {"ok": True}
